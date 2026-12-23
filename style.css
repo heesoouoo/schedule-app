@@ -89,3 +89,11 @@ details>summary{cursor:pointer;font-weight:600;min-height:44px;line-height:44px}
 .bs{font-size:14px;color:var(--sub);margin:0 0 14px}.bs dt{font-weight:600;color:var(--ink)}.bs dd{margin:0 0 8px;overflow-wrap:anywhere}
 #tabs button{flex:none}
 @media(max-width:700px){#sync{display:none}.hl span+span{display:none}}
+/* 비고 */
+.in{min-width:100%}
+.nt,.nh{flex:1;min-width:340px;border-left:1px solid var(--line);background:var(--bg);position:relative;z-index:4}
+.nh{display:flex;align-items:flex-end;padding:4px 12px;font-size:13px;font-weight:600;color:var(--sub)}
+.nt{color:var(--ink);border-width:0 0 0 1px;text-align:left;padding:0 12px;line-height:1.25;overflow:hidden;display:block;height:100%}.nt b,.nt small{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.nt b{font-weight:500;font-size:14px}.nt small{font-size:13px;color:var(--sub)}
+.nt.no{font-size:13px;color:var(--sub);opacity:.55}.row:hover .nt{background:var(--pale)}.row:hover .nt.no,.nt.no:focus-visible{opacity:1}
+.wn .row:not(.cat)>.tr,.wn .ht2{margin-right:110px}
+.cl{list-style:none;padding:0;margin:0 0 14px}.cl li{border-top:1px solid var(--line);padding:9px 0;font-size:14px}.cl div{white-space:pre-wrap;overflow-wrap:anywhere}.cl small{font-size:13px;color:var(--sub)}.cl .none{color:var(--sub)}.lk{border:0;background:none;color:var(--red);padding:4px 6px;font-size:13px}
