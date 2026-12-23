@@ -3,6 +3,7 @@
 window.SCHEDULE_CONFIG = {
   owner: "heesoouoo",
   repo: "schedule-data",
+  publicRepo: "schedule-public",
   branch: "main",
   path: "schedule.json"
 };

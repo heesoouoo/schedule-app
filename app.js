@@ -42,7 +42,7 @@ const invert=ops=>ops.map(o=>o.add?{c:'tasks',id:o.add.id,set:{del:true},was:{de
 const rebuild=()=>{cur=clone(srv);for(const q of queue)apply(cur,q.ops);render()};
 let tm;const toast=s=>{const e=$('toast');e.textContent=s;e.hidden=false;clearTimeout(tm);tm=setTimeout(()=>e.hidden=true,5000)};
 const sync=s=>$('sync').textContent=s;
-function save(ops,msg,opt={}){if(ro){toast('읽기 전용입니다. 저장소 쓰기 권한이 필요합니다.');return false}if(!ops.length)return true;
+function save(ops,msg,opt={}){if(ro){toast('보기 전용입니다. 수정하려면 오른쪽 위에서 접속 키를 넣으세요.');return false}if(!ops.length)return true;
  queue.push({ops:clone(ops),msg,undo:!opt.undo});rebuild();if(!opt.quiet)toast(msg);pump();return true}
 let pumping=false;
 async function pump(){if(pumping)return;pumping=true;
@@ -52,10 +52,11 @@ async function pump(){if(pumping)return;pumping=true;
     try{const s=await be.put(d,sha,q.msg);srv=d;sha=s;queue.shift();if(q.undo){undo.push(q);$('undo').disabled=false}rebuild();break}
     catch(e){if((e.status===409||e.status===422)&&n<5){await new Promise(r=>setTimeout(r,200+Math.random()*500*(n+1)));await pull(true);continue}throw e}}
   }catch(e){queue=[];rebuild();toast(errText(e));sync('저장 실패');pumping=false;if(e.status===401)expired();return}}
- pumping=false;sync(stamp())}
-const stamp=()=>be?.kind==='file'?'파일로 여는 중 (GitHub에 저장되지 않음)':`${me} · ${new Date().toLocaleTimeString('ko-KR',{hour:'numeric',minute:'2-digit'})} 동기화${ro?' · 읽기 전용':''}`;
+ pumping=false;sync(stamp());share()}
+const hm=()=>new Date().toLocaleTimeString('ko-KR',{hour:'numeric',minute:'2-digit'});
+const stamp=()=>be?.kind==='view'?`보기 전용 · ${hm()} 확인`:`${me} · ${hm()} 동기화${ro?' · 읽기 전용':''}`;
 const errText=e=>e.status===403?(/rate limit/i.test(e.message)?'GitHub 요청 한도를 넘었습니다. 잠시 뒤 다시 시도하세요.':'저장 권한이 없습니다. 관리자에게 토큰 권한(Contents: Read and write)을 확인해 달라고 하세요.'):e.status===404?'일정 파일을 찾지 못했습니다. 관리자에게 토큰의 저장소 선택을 확인해 달라고 하세요.':e.status===401?'연결용 토큰이 만료됐거나 취소됐습니다. 관리자가 토큰을 새로 등록하면 같은 키로 다시 들어올 수 있습니다.':e.status===409||e.status===422?'동시에 저장하는 사람이 많아 저장하지 못했습니다. 다시 시도하세요.':e.status?`GitHub 오류 ${e.status}: ${e.message}`:e.message&&e.name!=='TypeError'?e.message:'GitHub에 연결하지 못했습니다. 네트워크를 확인하세요. 저장되지 않은 수정은 취소됐습니다.';
-async function pull(force){if(!be||be.kind==='file'||(pumping&&!force))return;const r=await be.load();if(!force&&(pumping||queue.length))return;if(r.sha!==sha){srv=r.doc;sha=r.sha;rebuild()}else if(force)srv=r.doc}
+async function pull(force){if(!be||(pumping&&!force))return;const r=await be.load();if(!force&&(pumping||queue.length))return;if(r.sha!==sha){srv=r.doc;sha=r.sha;rebuild()}else if(force)srv=r.doc}
 $('undo').onclick=()=>{const u=undo.pop();$('undo').disabled=!undo.length;if(u)save(invert(u.ops),'되돌림: '+u.msg,{undo:true})};
 // ===== GitHub =====
 // 작업 하나를 한 줄에 적어 커밋 diff를 읽기 쉽게 함
@@ -68,12 +69,23 @@ function valid(d){const D=/^\d{4}-\d\d-\d\d$/;if(d?.schema!==1||!Array.isArray(d
  if(d.milestones.some(m=>!D.test(m.date)))throw Error('마일스톤 날짜가 잘못됐습니다.');d.acks??={};d.holidays??={};return d}
 const enc=p=>p.split('/').map(encodeURIComponent).join('/');
 function github(c){const R=`/repos/${encodeURIComponent(c.owner)}/${encodeURIComponent(c.repo)}`,call=async(p,o={})=>{const r=await fetch('https://api.github.com'+p,{cache:'no-cache',...o,headers:{Accept:'application/vnd.github+json','X-GitHub-Api-Version':'2022-11-28',Authorization:'Bearer '+c.token}});const j=await r.json().catch(()=>({}));if(!r.ok)throw Object.assign(Error(j.message||r.statusText),{status:r.status});return j};
- return{kind:'github',repo:()=>call(R),
+ return{kind:'github',call,repo:()=>call(R),
   async load(){const j=await call(`${R}/contents/${enc(c.path)}?ref=${encodeURIComponent(c.branch)}`);return{doc:valid(JSON.parse(unb(j.content))),sha:j.sha}},
   async put(d,s,m){const j=await call(`${R}/contents/${enc(c.path)}`,{method:'PUT',body:JSON.stringify({message:m.length>180?m.slice(0,177)+'...\n\n'+m:m,content:b64(dump(d)),sha:s,branch:c.branch,author:{name:me,email:'noreply@schedule.invalid'}})});return j.content.sha},
   commits:()=>call(`${R}/commits?path=${encodeURIComponent(c.path)}&sha=${encodeURIComponent(c.branch)}&per_page=50`)}}
+// ===== 공개용 사본 =====
+// 누구나 보는 저장소에는 메모, 비고(근거), 기준·가정, 공통코드 상세, 수정자 이름을 빼고 올림
+const strip=(d,rev)=>{const o=clone(d);delete o.commonCodes;delete o.commonNote;o.notes=[];o.rev=rev;o.tasks=o.tasks.filter(t=>!t.del).map(({basis,memo,...t})=>t);for(const g of o.groups)g.memo='';for(const k in o.acks)o.acks[k]={sig:o.acks[k].sig};return o};
+let shared='',sharing=false,warned=false;
+async function share(){if(sharing||pumping||be?.kind!=='github'||ro||!CFG.publicRepo||shared===sha)return;sharing=true;const b=be,P=`/repos/${encodeURIComponent(CFG.owner)}/${encodeURIComponent(CFG.publicRepo)}/contents/schedule.json`;
+ try{for(let n=0;n<4&&be===b;n++){const j=await b.call(P+'?ref=main');let rev='';try{rev=JSON.parse(unb(j.content)).rev}catch{}if(rev===sha){shared=sha;break}
+  await pull();const at=sha;try{await b.call(P,{method:'PUT',body:JSON.stringify({message:'일정 반영',content:b64(dump(strip(srv,at))),sha:j.sha,branch:'main',author:{name:'일정 점검판',email:'noreply@schedule.invalid'}})});shared=at;if(at===sha)break}
+  catch(e){if(e.status!==409&&e.status!==422)throw e;await new Promise(r=>setTimeout(r,400+Math.random()*800))}}}
+ catch(e){if(!warned&&(e.status===403||e.status===404)){warned=true;toast(`저장은 됐지만 공개 화면에는 반영되지 않았습니다. 관리자가 토큰의 저장소 목록에 ${CFG.publicRepo}를 추가해야 합니다.`)}}
+ sharing=false}
+const viewer=()=>({kind:'view',async load(){const r=await fetch(`https://raw.githubusercontent.com/${encodeURIComponent(CFG.owner)}/${encodeURIComponent(CFG.publicRepo)}/main/schedule.json`,{cache:'no-cache'});if(!r.ok)throw Object.assign(Error(r.statusText),{status:r.status});const d=valid(await r.json());for(const t of d.tasks){t.memo??='';t.basis??=''}return{doc:d,sha:d.rev||'v'}}});
+async function look(){$('conn').hidden=false;$('conn').innerHTML='<p>일정을 불러오는 중입니다.</p>';try{const v=viewer(),l=await v.load();be=v;me='';ro=true;srv=l.doc;sha=l.sha;seen=Date.now();start()}catch(e){$('conn').innerHTML=`<h2>일정을 불러오지 못했습니다</h2><p>네트워크를 확인하고 잠시 뒤 다시 시도하세요.</p><button class="b p" id="c-re">다시 시도</button> <button class="b" id="c-ed">접속 키로 들어가기</button>`;$('c-re').onclick=look;$('c-ed').onclick=()=>connect()}}
 const saveFile=(name,data,type)=>{const a=document.createElement('a'),u=URL.createObjectURL(new Blob([data],{type}));a.href=u;a.download=name;document.body.append(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(u),2e4)};
-$('js').onclick=()=>saveFile('schedule.json',dump(cur),'application/json');
 // ===== 접속 =====
 // access.js에는 접속 키로 암호화한 토큰만 들어 있음 (PBKDF2-SHA256 → AES-256-GCM)
 const CFG={branch:'main',path:'schedule.json',...window.SCHEDULE_CONFIG},ACC=window.SCHEDULE_ACCESS;
@@ -84,23 +96,24 @@ async function unlock(key){if(!crypto.subtle)throw Error('이 주소에서는 �
  try{return new TextDecoder().decode(await crypto.subtle.decrypt({name:'AES-GCM',iv:bin(ACC.iv)},k,bin(ACC.data)))}catch{throw Object.assign(Error('접속 키가 맞지 않습니다. 받은 키를 빠짐없이 넣었는지 확인하세요.'),{key:true})}}
 function connect(err='',keyOk=false){document.body.className='off';for(const i of['gantt','check','log','note'])$(i).hidden=true;$('conn').hidden=false;$('ttl').textContent='구축 일정 점검판';const nm0=ls.get('name')||'',E=err?`<p class="err" role="alert">${esc(err)}</p>`:'';
  if(!ACC?.data){$('conn').innerHTML=`<h2>아직 접속 키가 없습니다</h2>${E}<p>관리자가 접속 키를 등록하면 이 화면에서 키와 이름을 넣고 들어올 수 있습니다.</p><p><a href="admin.html">관리자: 접속 키 만들기</a></p>`;return}
- if(keyOk){$('conn').innerHTML=`<h2>일정을 열지 못했습니다</h2>${E}<button class="b p" id="c-re">다시 시도</button> <button class="b" id="c-new">접속 키 다시 넣기</button>`;$('c-re').onclick=()=>location.reload();$('c-new').onclick=()=>{ls.del('key');connect()};return}
- $('conn').innerHTML=`<h2>일정 점검판 들어가기</h2><p>담당자에게 받은 접속 키와 이름을 넣으세요. 이 브라우저에서는 다음부터 바로 열립니다.</p>${E}<form id="cf"><label class="f"><span>접속 키</span><input id="c-key" type="password" autocomplete="off" autocapitalize="off" spellcheck="false" required></label><label class="ck"><input type="checkbox" id="c-show"><span>키 보기</span></label>
- <label class="f"><span>계정명 (한글)</span><input id="c-name" value="${esc(nm0)}" maxlength="32" autocomplete="name" placeholder="예: 홍길동 재단" required><small>수정 기록에 이 이름이 남습니다. 뒤에 소속을 붙이면 구분하기 쉽습니다.</small></label><button class="b p" id="c-go">들어가기</button></form>`;
+ if(keyOk){$('conn').innerHTML=`<h2>일정을 열지 못했습니다</h2>${E}<button class="b p" id="c-re">다시 시도</button> <button class="b" id="c-new">접속 키 다시 넣기</button> <button class="b" id="c-back">보기만 하기</button>`;$('c-back').onclick=look;$('c-re').onclick=()=>location.reload();$('c-new').onclick=()=>{ls.del('key');connect()};return}
+ $('conn').innerHTML=`<h2>일정 수정하기</h2><p>담당자에게 받은 접속 키와 이름을 넣으세요. 이 브라우저에서는 다음부터 바로 수정할 수 있습니다.</p>${E}<form id="cf"><label class="f"><span>접속 키</span><input id="c-key" type="password" autocomplete="off" autocapitalize="off" spellcheck="false" required></label><label class="ck"><input type="checkbox" id="c-show"><span>키 보기</span></label>
+ <label class="f"><span>계정명 (한글)</span><input id="c-name" value="${esc(nm0)}" maxlength="32" autocomplete="name" placeholder="예: 홍길동 재단" required><small>수정 기록에 이 이름이 남습니다. 뒤에 소속을 붙이면 구분하기 쉽습니다.</small></label><button class="b p" id="c-go">들어가기</button> <button type="button" class="b" id="c-back">보기만 하기</button></form>`;$('c-back').onclick=look;
  $('c-show').onchange=e=>$('c-key').type=e.target.checked?'text':'password';
  $('cf').onsubmit=e=>{e.preventDefault();const n=$('c-name').value.normalize('NFC').trim().replace(/\s+/g,' ');if(!NAME.test(n))return toast('계정명은 한글 2~10자로 적으세요. 소속은 띄어쓰고 한글로 붙일 수 있습니다.');enter(tidy($('c-key').value),n)}}
 async function enter(key,name){const b=$('c-go');if(b){b.disabled=true;b.textContent='확인하는 중'}let ok=false;
  try{const token=await unlock(key);ok=true;ls.set('key',key);ls.set('name',name);const g=github({...CFG,token}),[r,l]=await Promise.all([g.repo(),g.load()]);be=g;me=name;ro=r.permissions?.push===false||!!r.archived;srv=l.doc;sha=l.sha;start()}
  catch(e){const typed=b&&{k:$('c-key').value,n:$('c-name').value};if(e.key)ls.del('key');connect(errText(e),ok);if(typed&&!ok&&$('c-key')){$('c-key').value=typed.k;$('c-name').value=typed.n;$('c-key').focus()}}}
 let restored=false;
-const start=()=>{queue=[];undo=[];commits=[];first=true;$('undo').disabled=true;$('conn').hidden=true;$('conn').innerHTML='';document.body.className='';$('js').hidden=be.kind!=='file';$('out').textContent='나가기';sync(stamp());
+const start=()=>{queue=[];undo=[];commits=[];first=true;$('undo').disabled=true;$('conn').hidden=true;$('conn').innerHTML='';document.body.className='';$('out').textContent=be.kind==='view'?'수정하기':'나가기';shared='';warned=false;sync(stamp());share();
  if(!shut)shut=new Set(['g:ms',...srv.groups.flatMap((g,i)=>i?['g:'+g.id,'c:'+g.id]:['c:'+g.id])]);
  if(view&&!restored){restored=true;const o=(i,v)=>{if(v){const e=document.createElement('option');e.value=v;$(i).append(e);$(i).value=v}};if(['gantt','check','log','note'].includes(view.tab))tab=view.tab;$('q').value=view.q||'';o('fc',view.fc);o('fo',view.fo);if([...$('fs').options].some(x=>x.value===view.fs))$('fs').value=view.fs;if(['5.2','8','13'].includes(view.zm)){$('zm').value=view.zm;px=+view.zm}}
  rebuild();saveView()};
 const leave=()=>{saveView();be=null;srv=cur=null;queue=[];close()};
 const expired=()=>{leave();connect(errText({status:401}),true)};
-$('out').onclick=()=>{const b=$('out');if(pumping)return toast('저장이 끝난 뒤 다시 누르세요.');if(!b.dataset.y){b.dataset.y=1;b.textContent='한 번 더 누르면 나감';setTimeout(()=>{delete b.dataset.y;b.textContent='나가기'},4000);return}ls.del('key');leave();connect()};
-const poll=()=>{if(document.hidden||!be||be.kind==='file'||pumping||drag)return;pull().then(()=>{if(!pumping)sync(stamp())}).catch(e=>e.status===401?expired():sync('동기화 실패, 다시 시도하는 중'))};
+$('out').onclick=()=>{const b=$('out');if(be?.kind==='view'){leave();return connect()}if(pumping)return toast('저장이 끝난 뒤 다시 누르세요.');if(!b.dataset.y){b.dataset.y=1;b.textContent='한 번 더 누르면 나감';setTimeout(()=>{delete b.dataset.y;if(be?.kind==='github')b.textContent='나가기'},4000);return}ls.del('key');delete b.dataset.y;leave();look()};
+let seen=0;
+const poll=()=>{if(document.hidden||!be||pumping||drag||be.kind==='view'&&Date.now()-seen<12e4)return;seen=Date.now();pull().then(()=>{if(!pumping)sync(stamp());share()}).catch(e=>e.status===401?expired():sync('동기화 실패, 다시 시도하는 중'))};
 setInterval(poll,3e4);addEventListener('focus',poll);addEventListener('beforeunload',e=>{if(queue.length)e.preventDefault()});
 // ===== 점검 규칙 =====
 const RULES={over:['종료일이 지났는데 완료 확인이 안 된 작업','실제로 끝났으면 완료로 체크하고, 아니면 날짜를 고치세요.'],start:['시작일이 됐는데 착수 확인이 안 된 작업','상태를 ‘진행 중’으로 바꾸거나 시작일을 고치세요.'],reply:['회신·결정·처리를 기다리는 작업','조정 열이 ‘회신 필요’, ‘결정 필요’, ‘처리 필요’인 작업입니다. 처리되면 완료로 체크하세요.'],late:['그룹의 오픈일 뒤에 끝나는 작업','그룹마다 연결된 마일스톤 날짜와 비교합니다.'],dev:['통합테스트 시작 뒤까지 남는 개발·적재 작업','①~⑦ 단계와 개발·구현·연계·적재 작업을 1·2차와 3차 통합테스트 시작일에 비교합니다.'],unit:['품질진단이 끝나기 전에 닫히는 단위테스트','⑦에서 나온 결함을 단위테스트가 받아주지 못할 수 있습니다.'],src:['원천 제공이 끝나기 전에 시작하는 ODS 적재','제공·변환·업로드 작업의 종료일을 ③의 시작일과 비교합니다.'],order:['앞 단계보다 먼저 시작하거나 끝나는 단계','①→②→③→⑥→⑦→⑧, ④→⑤→⑥ 순서로 봅니다. 기간이 겹치는 것은 교차 모델이라 문제로 보지 않습니다.'],cc:['카테고리마다 기간이 달라진 공통코드 작업','공통코드 작업은 모든 카테고리가 같은 기간을 씁니다.'],test:['2주에 못 미치는 통합테스트','휴일을 뺀 근무일 10일을 기준으로 봅니다.'],mile:['마일스톤과 날짜가 다른 작업',''],hol:['휴일에 시작하거나 끝나는 작업','아직 시작하지 않은 작업만 봅니다.']};
@@ -217,9 +230,9 @@ $('check').onclick=e=>{const d=e.target.closest('button')?.dataset;if(!d)return;
 let logAt='';
 function logs(){const mv=T.filter(t=>moved(t)||t.isNew),mm=M.filter(m=>m.date!==m.plan),del=cur.tasks.filter(t=>t.del),n=mv.length+mm.length+del.length,btn=(id,s)=>`<td><button class="b ed" data-rv="${esc(id)}">${s}</button></td>`,v2=T.filter(t=>t.diff&&t.diff!=='유지'),op=$('log').querySelector('details')?.open;
  $('log').innerHTML=`<section><h2>v2안(12/23) 이후 바뀐 일정 ${n}건</h2>${n?`<div class="scroll"><table><thead><tr><th>작업</th><th>기존 WBS v1.7</th><th>v2안</th><th>현재</th><th>변경</th><th></th></tr></thead><tbody>${mm.map(m=>`<tr><td>마일스톤 ${esc(m.name)}</td><td></td><td class="n">${md(m.plan)}</td><td class="n">${md(m.date)}</td><td class="n">${m.date>m.plan?'연기':'당김'}</td>${btn(m.id,'v2안으로')}</tr>`).join('')}${mv.map(t=>`<tr><td>${esc(t.name)}<br><small>${esc(t.cat)} · ${esc(t.org)}</small></td><td class="n">${t.base.length?rng(t.base):'없음'}</td><td class="n">${t.isNew?'없음':rng(t.plan)}</td><td class="n">${rng(t.segs)}</td><td class="n">${esc(adj(t))}</td>${t.isNew?'<td></td>':btn(t.id,'v2안으로')}</tr>`).join('')}${del.map(t=>`<tr><td>${esc(nm(t))}</td><td></td><td class="n">${t.isNew?'없음':rng(t.plan)}</td><td>삭제됨</td><td>삭제</td>${btn(t.id,'복원')}</tr>`).join('')}</tbody></table></div>`:'<p>아직 옮긴 일정이 없습니다. 간트에서 막대를 끌거나 작업을 눌러 날짜를 고치면 여기에 모입니다.</p>'}</section>
- <section><h2>수정 기록</h2><p>${be.kind==='file'?'이 화면에서 고친 내용입니다.':'최근 50건입니다. 이름은 접속할 때 각자 적은 계정명입니다.'}</p><div id="cm">${commits.map(c=>{const d=new Date(c.commit.author.date),u=/^https:\/\/github\.com\//.test(c.html_url||'')?c.html_url:'';return`<div class="it"><div class="g"><b>${esc(c.commit.message.split('\n')[0])}</b><small>${isNaN(d)?'':d.toLocaleString('ko-KR',{month:'numeric',day:'numeric',hour:'numeric',minute:'2-digit'})} · ${esc(c.commit.author.name)}${u?` · <a href="${esc(u)}" target="_blank" rel="noopener noreferrer">GitHub에서 보기</a>`:''}</small></div></div>`}).join('')||'<p>불러오는 중이거나 기록이 없습니다.</p>'}</div></section>
- <section><details ${op?'open':''}><summary>직전안에서 v2안으로 바뀐 항목과 근거 ${v2.length}건</summary><div class="scroll"><table><thead><tr><th>작업</th><th>직전안</th><th>v2안</th><th>변경</th><th>비고(근거)</th></tr></thead><tbody>${v2.map(t=>`<tr><td>${esc(t.name)}<br><small>${esc(t.cat)} · ${esc(t.org)}</small></td><td>${esc(t.prev)}</td><td class="n">${rng(t.plan)}</td><td>${esc(t.diff)}</td><td style="min-width:260px">${esc(t.basis)}</td></tr>`).join('')}</tbody></table></div></details></section>`;
- if(logAt!==sha){logAt=sha;be.commits().then(c=>{commits=c;if(tab==='log'&&be)logs()}).catch(()=>{logAt='';toast('수정 기록을 불러오지 못했습니다.')})}}
+ ${be.kind==='view'?'':`<section><h2>수정 기록</h2><p>최근 50건입니다. 이름은 접속할 때 각자 적은 계정명입니다.</p><div id="cm">${commits.map(c=>{const d=new Date(c.commit.author.date),u=/^https:\/\/github\.com\//.test(c.html_url||'')?c.html_url:'';return`<div class="it"><div class="g"><b>${esc(c.commit.message.split('\n')[0])}</b><small>${isNaN(d)?'':d.toLocaleString('ko-KR',{month:'numeric',day:'numeric',hour:'numeric',minute:'2-digit'})} · ${esc(c.commit.author.name)}${u?` · <a href="${esc(u)}" target="_blank" rel="noopener noreferrer">GitHub에서 보기</a>`:''}</small></div></div>`}).join('')||'<p>불러오는 중이거나 기록이 없습니다.</p>'}</div></section>`}
+ <section><details ${op?'open':''}><summary>직전안에서 v2안으로 바뀐 항목${be.kind==='view'?'':'과 근거'} ${v2.length}건</summary><div class="scroll"><table><thead><tr><th>작업</th><th>직전안</th><th>v2안</th><th>변경</th>${be.kind==='view'?'':'<th>비고(근거)</th>'}</tr></thead><tbody>${v2.map(t=>`<tr><td>${esc(t.name)}<br><small>${esc(t.cat)} · ${esc(t.org)}</small></td><td>${esc(t.prev)}</td><td class="n">${rng(t.plan)}</td><td>${esc(t.diff)}</td>${be.kind==='view'?'':`<td style="min-width:260px">${esc(t.basis)}</td>`}</tr>`).join('')}</tbody></table></div></details></section>`;
+ if(be.kind!=='view'&&logAt!==sha){logAt=sha;be.commits().then(c=>{commits=c;if(tab==='log'&&be)logs()}).catch(()=>{logAt='';toast('수정 기록을 불러오지 못했습니다.')})}}
 $('log').onclick=e=>{const id=e.target.closest('[data-rv]')?.dataset.rv;if(!id)return;const m=M.find(m=>m.id===id);if(m)return save([edOp('milestones',m,{date:m.plan})],`마일스톤 ${m.name}: v2안으로 복귀`);const t=cur.tasks.find(t=>t.id===id);t.del?save([edOp('tasks',t,{del:null})],`${nm(t)}: 작업 복원`):save([edOp('tasks',t,{segs:t.plan,adj:t.adj0})],`${nm(t)}: v2안 일정으로 복귀`)};
 // ===== 기준·가정 =====
 function note(){if(noteEd)return;const c=cur.commonCodes;$('note').innerHTML=`<section><div class="sh"><h2>기준·가정</h2><button class="b ed" data-ne>편집</button></div><ul>${cur.notes.map(n=>`<li>${esc(n)}</li>`).join('')}</ul></section>${c?.length?`<section><h2>공통코드 작업 (모든 카테고리 같은 기간)</h2><p>${esc(cur.commonNote)}</p><div class="scroll"><table style="min-width:1500px"><thead><tr>${c[0].map(x=>`<th>${esc(x)}</th>`).join('')}</tr></thead><tbody>${c.slice(1).map(r=>`<tr>${r.map(x=>`<td>${esc(x)}</td>`).join('')}</tr>`).join('')}</tbody></table></div></section>`:''}`}
@@ -227,7 +240,7 @@ $('note').onclick=e=>{const t=e.target;if(t.matches('[data-ne]')){noteEd=clone(c
  else if(t.matches('[data-ns]')){const l=$('nt').value.split('\n').map(s=>s.trim()).filter(Boolean),was=noteEd;noteEd=false;if(!same(l,was))save([{c:'notes',set:l,was}],'기준·가정 수정');note()}else if(t.matches('[data-nx]')){noteEd=false;note()}};
 // ===== 화면 =====
 function render(){if(!cur||drag)return;hol=new Map(Object.entries(cur.holidays));G=cur.groups;T=sorted(cur);M=cur.milestones;F=checks(cur);const o=opened(),D=today(),nx=[...M].sort((a,b)=>a.date<b.date?-1:1).find(m=>m.date>=D),n=T.filter(t=>t.st!=='대체');
- document.body.classList.toggle('ro',ro);$('ttl').textContent=cur.title;
+ document.body.classList.toggle('ro',ro);const pub=be.kind==='view';$('tabs').querySelector('[data-t=note]').hidden=pub;if(pub&&tab==='note')tab='gantt';$('ttl').textContent=cur.title;
  $('kp').innerHTML=[...(nx?[[`${md(nx.date)} ${nx.name.split(' · ')[0]}까지`,dn(nx.date)-dn(D)+'일']]:[]),['완료 확인',`${n.filter(t=>t.st==='완료').length}/${n.length}`],['점검 항목',o.length]].map(([a,b])=>`<div><dt>${esc(a)}</dt><dd>${b}</dd></div>`).join('');$('cn').textContent=o.length||'';
  for(const[i,l,a]of[['fc','전체 카테고리',G.map(g=>[g.id,g.id])],['fo','전체 업체',[['재단*','재단 전체'],...[...new Set(T.map(t=>t.org))].map(x=>[x,x])]]]){const v=$(i).value;$(i).innerHTML=`<option value="">${l}</option>`+a.map(([x,y])=>`<option value="${esc(x)}" ${x===v?'selected':''}>${esc(y)}</option>`).join('')}
  for(const b of $('tabs').querySelectorAll('[data-t]')){b.setAttribute('aria-selected',b.dataset.t===tab);if(b.dataset.t===tab)b.setAttribute('aria-current','page');else b.removeAttribute('aria-current')}for(const i of['gantt','check','log','note'])$(i).hidden=i!==tab;$('tools').querySelectorAll('input,select,#now,#fold').forEach(x=>x.hidden=tab!=='gantt');
@@ -260,9 +273,9 @@ function book(){const wb=new ExcelJS.Workbook(),ws=wb.addWorksheet('간트차트
  tbl('진행 점검',['No','카테고리','업체','주요 Task','시작일','종료일','상태','완료 확인일','확인 필요','메모'],T.map(t=>[t.cat,[t.no,t.cat,t.org,nn(t),st(t),en(t),t.st==='대체'?'재계획됨':t.st,t.done,need(t),t.memo]]),[5,10,18,45,12,12,10,12,11,40]);
  tbl('점검 항목',['점검 내용','카테고리','업체','주요 Task','근거','처리'],F.map(f=>[f.cats[0],[RULES[f.r][0],f.cats.join(', '),f.org,f.name,f.m,acked(f)?'문제없음':'']]),[44,16,18,42,60,10]);
  if(cur.commonCodes?.length){tbl('공통코드 Task(동일 기간)',cur.commonCodes[0],cur.commonCodes.slice(1).map(v=>['',v]),[30,24,10,34,34,34,34,34,34,44]);wb.getWorksheet('공통코드 Task(동일 기간)').addRow([]).worksheet.addRow([cur.commonNote])}
- const n=wb.addWorksheet('기준·가정');n.getColumn(1).width=130;cur.notes.forEach(x=>{const c=n.addRow(['■ '+x]).getCell(1);c.font=font({size:10});c.alignment={wrapText:true,vertical:'top'}});return wb}
+ if(!cur.notes.length)return wb;const n=wb.addWorksheet('기준·가정');n.getColumn(1).width=130;cur.notes.forEach(x=>{const c=n.addRow(['■ '+x]).getCell(1);c.font=font({size:10});c.alignment={wrapText:true,vertical:'top'}});return wb}
 $('xl').onclick=async()=>{const b=$('xl');b.disabled=true;b.textContent='만드는 중';try{await lib();saveFile(`${cur.fileName||'구축일정_간트'}_${today().replaceAll('-','')}.xlsx`,await book().xlsx.writeBuffer(),'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')}catch(e){console.error(e);toast('엑셀을 만들지 못했습니다. 다시 시도하세요.')}b.disabled=false;b.textContent='엑셀 내려받기'};
 // ===== 시작 =====
 for(const k of['token','conn','shut','zm'])ls.del(k); // 이전 버전이 남긴 값 정리
-{const k=ls.get('key'),n=ls.get('name');if(ACC?.data&&k&&n){$('conn').innerHTML='<p>일정을 불러오는 중입니다.</p>';enter(k,n)}else connect()}
+{const k=ls.get('key'),n=ls.get('name');if(ACC?.data&&k&&n){$('conn').innerHTML='<p>일정을 불러오는 중입니다.</p>';enter(k,n)}else look()}
 }
