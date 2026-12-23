@@ -14,8 +14,9 @@ const wdiff=(a,b)=>{const x=dn(a),y=dn(b);return y>=x?wds(x+1,y):-wds(y+1,x)};
 // ===== 상태 =====
 let srv=null,sha='',cur=null,queue=[],undo=[],be=null,ro=false,me='',commits=[],T=[],M=[],G=[],F=[],tab='gantt',draft=null,first=true,noteEd=false,drag=null,px=5.2,x0=0,W=0;
 const ls={get(k){try{return localStorage.getItem('sched-'+k)??sessionStorage.getItem('sched-'+k)}catch{return null}},set(k,v,s){try{(s?sessionStorage:localStorage).setItem('sched-'+k,v)}catch{}},del(k){try{localStorage.removeItem('sched-'+k);sessionStorage.removeItem('sched-'+k)}catch{}}};
-let shut;try{shut=new Set(JSON.parse(ls.get('shut')))}catch{shut=null}
-if(!ls.get('shut'))shut=null;
+// 화면 상태(접힘, 탭, 필터, 배율, 위치)는 브라우저별로 기억
+const view=(()=>{try{return JSON.parse(ls.get('view'))||null}catch{return null}})();
+let shut=Array.isArray(view?.shut)?new Set(view.shut):null,pos=view?.pos||null;
 const grp=id=>G.find(g=>g.id===id),gi=id=>G.findIndex(g=>g.id===id);
 const ocol=o=>{const c=cur?.orgColors?.[o];return/^#[0-9a-f]{6}$/i.test(c||'')?c:''};
 const isF=t=>t.org.startsWith('재단'),isB=t=>t.org==='구축사',col=t=>isF(t)?'#A6A6A6':ocol(t.org)?ocol(t.org):isB(t)?grp(t.cat)?.color||'#595959':'#2F9C95';
@@ -50,10 +51,10 @@ async function pump(){if(pumping)return;pumping=true;
     if(bad.length){queue.shift();rebuild();toast(`다른 사람이 먼저 고친 항목이라 저장하지 않았습니다: ${bad.slice(0,3).join(', ')}. 최신 내용을 확인하고 다시 수정하세요.`);break}
     try{const s=await be.put(d,sha,q.msg);srv=d;sha=s;queue.shift();if(q.undo){undo.push(q);$('undo').disabled=false}rebuild();break}
     catch(e){if((e.status===409||e.status===422)&&n<5){await new Promise(r=>setTimeout(r,200+Math.random()*500*(n+1)));await pull(true);continue}throw e}}
-  }catch(e){queue=[];rebuild();toast(errText(e));sync('저장 실패');pumping=false;if(e.status===401)logout('토큰이 만료됐거나 취소됐습니다. 새 토큰으로 다시 연결하세요.');return}}
+  }catch(e){queue=[];rebuild();toast(errText(e));sync('저장 실패');pumping=false;if(e.status===401)expired();return}}
  pumping=false;sync(stamp())}
 const stamp=()=>be?.kind==='file'?'파일로 여는 중 (GitHub에 저장되지 않음)':`${me} · ${new Date().toLocaleTimeString('ko-KR',{hour:'numeric',minute:'2-digit'})} 동기화${ro?' · 읽기 전용':''}`;
-const errText=e=>e.status===403?(/rate limit/i.test(e.message)?'GitHub 요청 한도를 넘었습니다. 잠시 뒤 다시 시도하세요.':'저장 권한이 없습니다. 토큰의 Contents 권한이 Read and write인지 확인하세요.'):e.status===404?'저장소나 파일을 찾지 못했습니다. 주소와 토큰 권한을 확인하세요.':e.status===401?'토큰이 맞지 않거나 만료됐습니다.':e.status===409||e.status===422?'동시에 저장하는 사람이 많아 저장하지 못했습니다. 다시 시도하세요.':e.status?`GitHub 오류 ${e.status}: ${e.message}`:e.message&&e.name!=='TypeError'?e.message:'GitHub에 연결하지 못했습니다. 네트워크를 확인하세요. 저장되지 않은 수정은 취소됐습니다.';
+const errText=e=>e.status===403?(/rate limit/i.test(e.message)?'GitHub 요청 한도를 넘었습니다. 잠시 뒤 다시 시도하세요.':'저장 권한이 없습니다. 관리자에게 토큰 권한(Contents: Read and write)을 확인해 달라고 하세요.'):e.status===404?'일정 파일을 찾지 못했습니다. 관리자에게 토큰의 저장소 선택을 확인해 달라고 하세요.':e.status===401?'연결용 토큰이 만료됐거나 취소됐습니다. 관리자가 토큰을 새로 등록하면 같은 키로 다시 들어올 수 있습니다.':e.status===409||e.status===422?'동시에 저장하는 사람이 많아 저장하지 못했습니다. 다시 시도하세요.':e.status?`GitHub 오류 ${e.status}: ${e.message}`:e.message&&e.name!=='TypeError'?e.message:'GitHub에 연결하지 못했습니다. 네트워크를 확인하세요. 저장되지 않은 수정은 취소됐습니다.';
 async function pull(force){if(!be||be.kind==='file'||(pumping&&!force))return;const r=await be.load();if(!force&&(pumping||queue.length))return;if(r.sha!==sha){srv=r.doc;sha=r.sha;rebuild()}else if(force)srv=r.doc}
 $('undo').onclick=()=>{const u=undo.pop();$('undo').disabled=!undo.length;if(u)save(invert(u.ops),'되돌림: '+u.msg,{undo:true})};
 // ===== GitHub =====
@@ -67,31 +68,39 @@ function valid(d){const D=/^\d{4}-\d\d-\d\d$/;if(d?.schema!==1||!Array.isArray(d
  if(d.milestones.some(m=>!D.test(m.date)))throw Error('마일스톤 날짜가 잘못됐습니다.');d.acks??={};d.holidays??={};return d}
 const enc=p=>p.split('/').map(encodeURIComponent).join('/');
 function github(c){const R=`/repos/${encodeURIComponent(c.owner)}/${encodeURIComponent(c.repo)}`,call=async(p,o={})=>{const r=await fetch('https://api.github.com'+p,{cache:'no-cache',...o,headers:{Accept:'application/vnd.github+json','X-GitHub-Api-Version':'2022-11-28',Authorization:'Bearer '+c.token}});const j=await r.json().catch(()=>({}));if(!r.ok)throw Object.assign(Error(j.message||r.statusText),{status:r.status});return j};
- return{kind:'github',user:()=>call('/user'),repo:()=>call(R),
+ return{kind:'github',repo:()=>call(R),
   async load(){const j=await call(`${R}/contents/${enc(c.path)}?ref=${encodeURIComponent(c.branch)}`);return{doc:valid(JSON.parse(unb(j.content))),sha:j.sha}},
-  async put(d,s,m){const j=await call(`${R}/contents/${enc(c.path)}`,{method:'PUT',body:JSON.stringify({message:m.length>180?m.slice(0,177)+'...\n\n'+m:m,content:b64(dump(d)),sha:s,branch:c.branch})});return j.content.sha},
+  async put(d,s,m){const j=await call(`${R}/contents/${enc(c.path)}`,{method:'PUT',body:JSON.stringify({message:m.length>180?m.slice(0,177)+'...\n\n'+m:m,content:b64(dump(d)),sha:s,branch:c.branch,author:{name:me,email:'noreply@schedule.invalid'}})});return j.content.sha},
   commits:()=>call(`${R}/commits?path=${encodeURIComponent(c.path)}&sha=${encodeURIComponent(c.branch)}&per_page=50`)}}
-const local=()=>({kind:'file',log:[],async put(d,s,m){this.log.unshift({commit:{message:m,author:{name:'이 화면',date:new Date().toISOString()}}});return 'f'+Math.random()},async commits(){return this.log}});
 const saveFile=(name,data,type)=>{const a=document.createElement('a'),u=URL.createObjectURL(new Blob([data],{type}));a.href=u;a.download=name;document.body.append(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(u),2e4)};
 $('js').onclick=()=>saveFile('schedule.json',dump(cur),'application/json');
-// ===== 연결 =====
-function connect(err=''){const c={...window.SCHEDULE_CONFIG},s=(()=>{try{return JSON.parse(ls.get('conn'))||{}}catch{return{}}})(),v={owner:c.owner||s.owner||'',repo:c.repo||s.repo||'schedule-data',branch:c.branch||s.branch||'main',path:c.path||s.path||'schedule.json'};
- document.body.className='off';for(const i of['gantt','check','log','note'])$(i).hidden=true;$('conn').hidden=false;$('ttl').textContent='구축 일정 점검판';
- $('conn').innerHTML=`<h2>GitHub 저장소에 연결</h2><p>일정은 비공개 저장소의 파일 하나에 저장되고, 수정할 때마다 본인 이름의 커밋으로 남습니다.</p>${err?`<p class="err" role="alert">${esc(err)}</p>`:''}<form id="cf">
- ${v.owner?`<p><b>${esc(v.owner)}/${esc(v.repo)}</b> 저장소의 ${esc(v.path)}</p>`:''}<details ${v.owner?'':'open'}><summary>저장소 위치</summary><label class="f"><span>조직 또는 계정</span><input id="c-owner" value="${esc(v.owner)}" autocomplete="off" required></label><label class="f"><span>저장소</span><input id="c-repo" value="${esc(v.repo)}" required></label><div class="two"><label class="f"><span>브랜치</span><input id="c-branch" value="${esc(v.branch)}" required></label><label class="f"><span>파일</span><input id="c-path" value="${esc(v.path)}" required></label></div></details>
- <label class="f"><span>개인 액세스 토큰</span><input id="c-token" type="password" autocomplete="off" required><small>GitHub의 Fine-grained token에서 이 저장소만 고르고 Contents 권한을 Read and write로 준 토큰입니다. 각자 자기 토큰을 씁니다.</small></label>
- <label class="ck"><input type="checkbox" id="c-keep"><span>이 브라우저에 토큰 기억하기 (공용 PC에서는 켜지 마세요)</span></label><button class="b p" id="c-go">연결</button> <a href="https://github.com/settings/personal-access-tokens/new" target="_blank" rel="noopener noreferrer" style="margin-left:10px">토큰 만들기</a></form>
- <hr><p>연결 없이 schedule.json을 열어 살펴볼 수도 있습니다. 이때 고친 내용은 GitHub에 저장되지 않습니다.</p><label class="f"><span>schedule.json 열기</span><input type="file" id="c-file" accept=".json,application/json"></label>`;
- $('cf').onsubmit=e=>{e.preventDefault();const o={};for(const k of['owner','repo','branch','path','token'])o[k]=$('c-'+k).value.trim();open_(o,$('c-keep').checked)};
- $('c-file').onchange=async e=>{try{srv=valid(JSON.parse(await e.target.files[0].text()));be=local();sha='file';me='';ro=false;start()}catch(x){connect(x.message)}}}
-async function open_(c,keep,saved){const b=$('c-go');if(b){b.disabled=true;b.textContent='연결하는 중'}
- try{const g=github(c),[u,r,l]=await Promise.all([g.user(),g.repo(),g.load()]);be=g;me=u.login;ro=r.permissions?.push===false||!!r.archived;srv=l.doc;sha=l.sha;if(!saved){const{token,...o}=c;ls.del('token');ls.set('conn',JSON.stringify(o));ls.set('token',token,!keep)}start()}
- catch(e){if(e.status===401)ls.del('token');connect(errText(e))}}
-const start=()=>{queue=[];undo=[];commits=[];first=true;$('undo').disabled=true;$('conn').hidden=true;$('conn').innerHTML='';document.body.className='';$('js').hidden=be.kind!=='file';$('out').textContent=be.kind==='file'?'닫기':'연결 끊기';sync(stamp());
- if(!shut)shut=new Set(srv.groups.map(g=>'c:'+g.id));rebuild()};
-function logout(m){ls.del('token');be=null;srv=cur=null;queue=[];close();connect(typeof m==='string'?m:'')}
-$('out').onclick=()=>{if(pumping)return toast('저장이 끝난 뒤 다시 누르세요.');logout()};
-const poll=()=>{if(document.hidden||!be||be.kind==='file'||pumping||drag)return;pull().then(()=>{if(!pumping)sync(stamp())}).catch(e=>e.status===401?logout('토큰이 만료됐거나 취소됐습니다. 새 토큰으로 다시 연결하세요.'):sync('동기화 실패, 다시 시도하는 중'))};
+// ===== 접속 =====
+// access.js에는 접속 키로 암호화한 토큰만 들어 있음 (PBKDF2-SHA256 → AES-256-GCM)
+const CFG={branch:'main',path:'schedule.json',...window.SCHEDULE_CONFIG},ACC=window.SCHEDULE_ACCESS;
+const NAME=/^[가-힣]{2,10}( [가-힣]{1,10}){0,2}$/,tidy=k=>k.normalize('NFKC').replace(/\s/g,'');
+const bin=s=>Uint8Array.from(atob(s),c=>c.charCodeAt(0));
+async function unlock(key){if(!crypto.subtle)throw Error('이 주소에서는 접속 키를 쓸 수 없습니다. https 주소로 접속하세요.');
+ const m=await crypto.subtle.importKey('raw',new TextEncoder().encode(key),'PBKDF2',false,['deriveKey']),k=await crypto.subtle.deriveKey({name:'PBKDF2',hash:'SHA-256',salt:bin(ACC.salt),iterations:ACC.iter},m,{name:'AES-GCM',length:256},false,['decrypt']);
+ try{return new TextDecoder().decode(await crypto.subtle.decrypt({name:'AES-GCM',iv:bin(ACC.iv)},k,bin(ACC.data)))}catch{throw Object.assign(Error('접속 키가 맞지 않습니다. 받은 키를 빠짐없이 넣었는지 확인하세요.'),{key:true})}}
+function connect(err='',keyOk=false){document.body.className='off';for(const i of['gantt','check','log','note'])$(i).hidden=true;$('conn').hidden=false;$('ttl').textContent='구축 일정 점검판';const nm0=ls.get('name')||'',E=err?`<p class="err" role="alert">${esc(err)}</p>`:'';
+ if(!ACC?.data){$('conn').innerHTML=`<h2>아직 접속 키가 없습니다</h2>${E}<p>관리자가 접속 키를 등록하면 이 화면에서 키와 이름을 넣고 들어올 수 있습니다.</p><p><a href="admin.html">관리자: 접속 키 만들기</a></p>`;return}
+ if(keyOk){$('conn').innerHTML=`<h2>일정을 열지 못했습니다</h2>${E}<button class="b p" id="c-re">다시 시도</button> <button class="b" id="c-new">접속 키 다시 넣기</button>`;$('c-re').onclick=()=>location.reload();$('c-new').onclick=()=>{ls.del('key');connect()};return}
+ $('conn').innerHTML=`<h2>일정 점검판 들어가기</h2><p>담당자에게 받은 접속 키와 이름을 넣으세요. 이 브라우저에서는 다음부터 바로 열립니다.</p>${E}<form id="cf"><label class="f"><span>접속 키</span><input id="c-key" type="password" autocomplete="off" autocapitalize="off" spellcheck="false" required></label><label class="ck"><input type="checkbox" id="c-show"><span>키 보기</span></label>
+ <label class="f"><span>계정명 (한글)</span><input id="c-name" value="${esc(nm0)}" maxlength="32" autocomplete="name" placeholder="예: 홍길동 재단" required><small>수정 기록에 이 이름이 남습니다. 뒤에 소속을 붙이면 구분하기 쉽습니다.</small></label><button class="b p" id="c-go">들어가기</button></form>`;
+ $('c-show').onchange=e=>$('c-key').type=e.target.checked?'text':'password';
+ $('cf').onsubmit=e=>{e.preventDefault();const n=$('c-name').value.normalize('NFC').trim().replace(/\s+/g,' ');if(!NAME.test(n))return toast('계정명은 한글 2~10자로 적으세요. 소속은 띄어쓰고 한글로 붙일 수 있습니다.');enter(tidy($('c-key').value),n)}}
+async function enter(key,name){const b=$('c-go');if(b){b.disabled=true;b.textContent='확인하는 중'}let ok=false;
+ try{const token=await unlock(key);ok=true;ls.set('key',key);ls.set('name',name);const g=github({...CFG,token}),[r,l]=await Promise.all([g.repo(),g.load()]);be=g;me=name;ro=r.permissions?.push===false||!!r.archived;srv=l.doc;sha=l.sha;start()}
+ catch(e){const typed=b&&{k:$('c-key').value,n:$('c-name').value};if(e.key)ls.del('key');connect(errText(e),ok);if(typed&&!ok&&$('c-key')){$('c-key').value=typed.k;$('c-name').value=typed.n;$('c-key').focus()}}}
+let restored=false;
+const start=()=>{queue=[];undo=[];commits=[];first=true;$('undo').disabled=true;$('conn').hidden=true;$('conn').innerHTML='';document.body.className='';$('js').hidden=be.kind!=='file';$('out').textContent='나가기';sync(stamp());
+ if(!shut)shut=new Set(['g:ms',...srv.groups.flatMap((g,i)=>i?['g:'+g.id,'c:'+g.id]:['c:'+g.id])]);
+ if(view&&!restored){restored=true;const o=(i,v)=>{if(v){const e=document.createElement('option');e.value=v;$(i).append(e);$(i).value=v}};if(['gantt','check','log','note'].includes(view.tab))tab=view.tab;$('q').value=view.q||'';o('fc',view.fc);o('fo',view.fo);if([...$('fs').options].some(x=>x.value===view.fs))$('fs').value=view.fs;if(['5.2','8','13'].includes(view.zm)){$('zm').value=view.zm;px=+view.zm}}
+ rebuild();saveView()};
+const leave=()=>{saveView();be=null;srv=cur=null;queue=[];close()};
+const expired=()=>{leave();connect(errText({status:401}),true)};
+$('out').onclick=()=>{const b=$('out');if(pumping)return toast('저장이 끝난 뒤 다시 누르세요.');if(!b.dataset.y){b.dataset.y=1;b.textContent='한 번 더 누르면 나감';setTimeout(()=>{delete b.dataset.y;b.textContent='나가기'},4000);return}ls.del('key');leave();connect()};
+const poll=()=>{if(document.hidden||!be||be.kind==='file'||pumping||drag)return;pull().then(()=>{if(!pumping)sync(stamp())}).catch(e=>e.status===401?expired():sync('동기화 실패, 다시 시도하는 중'))};
 setInterval(poll,3e4);addEventListener('focus',poll);addEventListener('beforeunload',e=>{if(queue.length)e.preventDefault()});
 // ===== 점검 규칙 =====
 const RULES={over:['종료일이 지났는데 완료 확인이 안 된 작업','실제로 끝났으면 완료로 체크하고, 아니면 날짜를 고치세요.'],start:['시작일이 됐는데 착수 확인이 안 된 작업','상태를 ‘진행 중’으로 바꾸거나 시작일을 고치세요.'],reply:['회신·결정·처리를 기다리는 작업','조정 열이 ‘회신 필요’, ‘결정 필요’, ‘처리 필요’인 작업입니다. 처리되면 완료로 체크하세요.'],late:['그룹의 오픈일 뒤에 끝나는 작업','그룹마다 연결된 마일스톤 날짜와 비교합니다.'],dev:['통합테스트 시작 뒤까지 남는 개발·적재 작업','①~⑦ 단계와 개발·구현·연계·적재 작업을 1·2차와 3차 통합테스트 시작일에 비교합니다.'],unit:['품질진단이 끝나기 전에 닫히는 단위테스트','⑦에서 나온 결함을 단위테스트가 받아주지 못할 수 있습니다.'],src:['원천 제공이 끝나기 전에 시작하는 ODS 적재','제공·변환·업로드 작업의 종료일을 ③의 시작일과 비교합니다.'],order:['앞 단계보다 먼저 시작하거나 끝나는 단계','①→②→③→⑥→⑦→⑧, ④→⑤→⑥ 순서로 봅니다. 기간이 겹치는 것은 교차 모델이라 문제로 보지 않습니다.'],cc:['카테고리마다 기간이 달라진 공통코드 작업','공통코드 작업은 모든 카테고리가 같은 기간을 씁니다.'],test:['2주에 못 미치는 통합테스트','휴일을 뺀 근무일 10일을 기준으로 봅니다.'],mile:['마일스톤과 날짜가 다른 작업',''],hol:['휴일에 시작하거나 끝나는 작업','아직 시작하지 않은 작업만 봅니다.']};
@@ -118,7 +127,8 @@ const filt=()=>$('q').value.trim()||$('fc').value||$('fo').value||$('fs').value;
 const vis=()=>{const q=$('q').value.trim().toLowerCase(),c=$('fc').value,o=$('fo').value,s=$('fs').value;return T.filter(t=>(!q||(t.name+' '+t.org+' '+(t.memo||'')+' '+t.no).toLowerCase().includes(q))&&(!c||t.cat===c)&&(!o||(o==='재단*'?isF(t):t.org===o))&&(!s||(s==='need'?need(t):s==='rep'?rep(t):s==='mv'?moved(t)||t.isNew:t.st===s)))};
 function range(){const a=[...T.flatMap(t=>[...t.segs.flat(),...t.base.flat()]),...M.map(m=>m.date)].map(dn);let x=Math.min(...a),y=Math.max(...a);return[x-(dow(x)+6)%7,y+7-(dow(y)+6)%7]}
 const uniq=l=>{const s=new Set;return l.filter(t=>!t.cc||!s.has(t.cc+t.name)&&s.add(t.cc+t.name))};
-const saveShut=()=>ls.set('shut',JSON.stringify([...shut]));
+const saveView=()=>{if(!cur||!shut)return;if(tab==='gantt'&&!$('gantt').hidden)pos=[$('main').scrollLeft,$('main').scrollTop];ls.set('view',JSON.stringify({shut:[...shut],tab,q:$('q').value,fc:$('fc').value,fo:$('fo').value,fs:$('fs').value,zm:$('zm').value,pos}))};
+let vt;const saveSoon=()=>{clearTimeout(vt);vt=setTimeout(saveView,250)};
 function gantt(){const D=today(),dd=dn(D),V=vis(),all=!!filt();let b;[x0,b]=range();W=(b-x0)*px;const X=s=>(dn(s)-x0)*px,w=(a,e)=>(dn(e)-dn(a)+1)*px,isShut=k=>!all&&shut.has(k),PAD=360;
  let h='';const U=uniq(V.filter(t=>t.st!=='대체'));for(let i=x0,lm='';i<b;i+=7){const s=ds(i),m=s.slice(0,7);if(m!==lm){const one=i+7<b&&ds(i+7).slice(0,7)!==m;h+=`<span class="mo" style="left:${(i-x0)*px}px">${one?'':s.slice(2,4)+'년 '}${+m.slice(5)}월</span>`;lm=m}
   const n=U.filter(t=>t.segs.some(([p,q])=>dn(p)<i+7&&dn(q)>=i)).length;h+=`<span class="wk${dd>=i&&dd<i+7?' now':''}" style="left:${(i-x0)*px}px;width:${7*px}px">${md(s)}</span><span class="ct" title="${md(s)} 주 ${n}건" style="left:${(i-x0)*px}px;width:${7*px-1}px;background:color-mix(in srgb,#005ca1 ${Math.min(40,n)}%,var(--bg))">${n||''}</span>`}
@@ -142,12 +152,12 @@ function gantt(){const D=today(),dd=dn(D),V=vis(),all=!!filt();let b;[x0,b]=rang
  $('gantt').innerHTML=`<div class="in" style="width:calc(var(--L) + ${W+PAD}px)"><div class="hd"><div class="hl"><span style="font-weight:600">${V.length}건</span><span>주차별 동시 작업 (공통코드 중복 제외)</span></div><div class="ht2" style="width:${W}px">${h}</div></div>${R}${L}</div>`;
  $('fold').disabled=all;$('fold').textContent=G.some(g=>!shut.has('g:'+g.id))?'모두 접기':'모두 펼치기';
  if($('pn').hidden){const q=s=>$('gantt').querySelector(s);(fc?q(`button[data-c="${CSS.escape(fc)}"],[data-c="${CSS.escape(fc)}"] .tg`):fi?q(`[data-id="${CSS.escape(fi)}"] ${fk}`):null)?.focus({preventScroll:true})}}
-$('fold').onclick=()=>{if(G.some(g=>!shut.has('g:'+g.id)))for(const g of G)shut.add('g:'+g.id);else shut.clear();saveShut();gantt();$('main').scrollTop=0};
+$('fold').onclick=()=>{if(G.some(g=>!shut.has('g:'+g.id)))for(const g of G)shut.add('g:'+g.id);else shut.clear();gantt();$('main').scrollTop=0;saveView()};
 const toNow=()=>{$('main').scrollLeft=(dn(today())-x0-10)*px};$('now').onclick=toNow;
 $('gantt').onchange=e=>{const r=e.target.closest('[data-id]');if(!r||!e.target.matches('[data-k]'))return;const t=T.find(t=>t.id===r.dataset.id),on=e.target.checked,o=tickOps(t,doneSet(t,on));if(!save(o,`${nm(t)}: ${on?'완료로 체크':'완료 체크 해제'}${o.length>1?` (같은 공통코드 작업 ${o.length}건)`:''}`))render()};
 let skip=false;
 $('gantt').onclick=e=>{if(skip)return skip=false;const m=e.target.closest('[data-m]');if(m)return mileEdit(m.dataset.m);
- const c=e.target.closest('[data-c]');if(c){if(filt())return toast('검색이나 필터를 쓰는 동안에는 모두 펼쳐서 보여줍니다.');const k=c.dataset.c;shut.has(k)?shut.delete(k):shut.add(k);saveShut();return gantt()}
+ const c=e.target.closest('[data-c]');if(c){if(filt())return toast('검색이나 필터를 쓰는 동안에는 모두 펼쳐서 보여줍니다.');const k=c.dataset.c;shut.has(k)?shut.delete(k):shut.add(k);gantt();return saveView()}
  const r=e.target.closest('[data-id]');if(r&&e.target.closest('.nm,.br'))edit(r.dataset.id)};
 $('gantt').onpointerdown=e=>{const b=e.target.closest('.br');if(!b||ro||e.pointerType==='touch'||e.button)return;const r=b.getBoundingClientRect(),o=e.clientX-r.left,z=Math.min(8,r.width/4),t=T.find(t=>t.id===b.closest('[data-id]').dataset.id);drag={b,t,i:+b.dataset.s,x:e.clientX,m:o<z?'l':o>r.width-z?'r':'m'};b.setPointerCapture(e.pointerId);skip=false};
 $('gantt').onpointermove=e=>{if(!drag)return;const{b,t,i,m}=drag,k=Math.round((e.clientX-drag.x)/px);if(!k&&!drag.on)return;drag.on=true;let[a,z]=t.segs[i],A=dn(a),Z=dn(z);
@@ -207,7 +217,7 @@ $('check').onclick=e=>{const d=e.target.closest('button')?.dataset;if(!d)return;
 let logAt='';
 function logs(){const mv=T.filter(t=>moved(t)||t.isNew),mm=M.filter(m=>m.date!==m.plan),del=cur.tasks.filter(t=>t.del),n=mv.length+mm.length+del.length,btn=(id,s)=>`<td><button class="b ed" data-rv="${esc(id)}">${s}</button></td>`,v2=T.filter(t=>t.diff&&t.diff!=='유지'),op=$('log').querySelector('details')?.open;
  $('log').innerHTML=`<section><h2>v2안(12/23) 이후 바뀐 일정 ${n}건</h2>${n?`<div class="scroll"><table><thead><tr><th>작업</th><th>기존 WBS v1.7</th><th>v2안</th><th>현재</th><th>변경</th><th></th></tr></thead><tbody>${mm.map(m=>`<tr><td>마일스톤 ${esc(m.name)}</td><td></td><td class="n">${md(m.plan)}</td><td class="n">${md(m.date)}</td><td class="n">${m.date>m.plan?'연기':'당김'}</td>${btn(m.id,'v2안으로')}</tr>`).join('')}${mv.map(t=>`<tr><td>${esc(t.name)}<br><small>${esc(t.cat)} · ${esc(t.org)}</small></td><td class="n">${t.base.length?rng(t.base):'없음'}</td><td class="n">${t.isNew?'없음':rng(t.plan)}</td><td class="n">${rng(t.segs)}</td><td class="n">${esc(adj(t))}</td>${t.isNew?'<td></td>':btn(t.id,'v2안으로')}</tr>`).join('')}${del.map(t=>`<tr><td>${esc(nm(t))}</td><td></td><td class="n">${t.isNew?'없음':rng(t.plan)}</td><td>삭제됨</td><td>삭제</td>${btn(t.id,'복원')}</tr>`).join('')}</tbody></table></div>`:'<p>아직 옮긴 일정이 없습니다. 간트에서 막대를 끌거나 작업을 눌러 날짜를 고치면 여기에 모입니다.</p>'}</section>
- <section><h2>수정 기록</h2><p>${be.kind==='file'?'이 화면에서 고친 내용입니다.':'저장소의 최근 커밋 50건입니다.'}</p><div id="cm">${commits.map(c=>{const d=new Date(c.commit.author.date),u=/^https:\/\/github\.com\//.test(c.html_url||'')?c.html_url:'';return`<div class="it"><div class="g"><b>${esc(c.commit.message.split('\n')[0])}</b><small>${isNaN(d)?'':d.toLocaleString('ko-KR',{month:'numeric',day:'numeric',hour:'numeric',minute:'2-digit'})} · ${esc(c.author?.login||c.commit.author.name)}${u?` · <a href="${esc(u)}" target="_blank" rel="noopener noreferrer">GitHub에서 보기</a>`:''}</small></div></div>`}).join('')||'<p>불러오는 중이거나 기록이 없습니다.</p>'}</div></section>
+ <section><h2>수정 기록</h2><p>${be.kind==='file'?'이 화면에서 고친 내용입니다.':'최근 50건입니다. 이름은 접속할 때 각자 적은 계정명입니다.'}</p><div id="cm">${commits.map(c=>{const d=new Date(c.commit.author.date),u=/^https:\/\/github\.com\//.test(c.html_url||'')?c.html_url:'';return`<div class="it"><div class="g"><b>${esc(c.commit.message.split('\n')[0])}</b><small>${isNaN(d)?'':d.toLocaleString('ko-KR',{month:'numeric',day:'numeric',hour:'numeric',minute:'2-digit'})} · ${esc(c.commit.author.name)}${u?` · <a href="${esc(u)}" target="_blank" rel="noopener noreferrer">GitHub에서 보기</a>`:''}</small></div></div>`}).join('')||'<p>불러오는 중이거나 기록이 없습니다.</p>'}</div></section>
  <section><details ${op?'open':''}><summary>직전안에서 v2안으로 바뀐 항목과 근거 ${v2.length}건</summary><div class="scroll"><table><thead><tr><th>작업</th><th>직전안</th><th>v2안</th><th>변경</th><th>비고(근거)</th></tr></thead><tbody>${v2.map(t=>`<tr><td>${esc(t.name)}<br><small>${esc(t.cat)} · ${esc(t.org)}</small></td><td>${esc(t.prev)}</td><td class="n">${rng(t.plan)}</td><td>${esc(t.diff)}</td><td style="min-width:260px">${esc(t.basis)}</td></tr>`).join('')}</tbody></table></div></details></section>`;
  if(logAt!==sha){logAt=sha;be.commits().then(c=>{commits=c;if(tab==='log'&&be)logs()}).catch(()=>{logAt='';toast('수정 기록을 불러오지 못했습니다.')})}}
 $('log').onclick=e=>{const id=e.target.closest('[data-rv]')?.dataset.rv;if(!id)return;const m=M.find(m=>m.id===id);if(m)return save([edOp('milestones',m,{date:m.plan})],`마일스톤 ${m.name}: v2안으로 복귀`);const t=cur.tasks.find(t=>t.id===id);t.del?save([edOp('tasks',t,{del:null})],`${nm(t)}: 작업 복원`):save([edOp('tasks',t,{segs:t.plan,adj:t.adj0})],`${nm(t)}: v2안 일정으로 복귀`)};
@@ -221,10 +231,11 @@ function render(){if(!cur||drag)return;hol=new Map(Object.entries(cur.holidays))
  $('kp').innerHTML=[...(nx?[[`${md(nx.date)} ${nx.name.split(' · ')[0]}까지`,dn(nx.date)-dn(D)+'일']]:[]),['완료 확인',`${n.filter(t=>t.st==='완료').length}/${n.length}`],['점검 항목',o.length]].map(([a,b])=>`<div><dt>${esc(a)}</dt><dd>${b}</dd></div>`).join('');$('cn').textContent=o.length||'';
  for(const[i,l,a]of[['fc','전체 카테고리',G.map(g=>[g.id,g.id])],['fo','전체 업체',[['재단*','재단 전체'],...[...new Set(T.map(t=>t.org))].map(x=>[x,x])]]]){const v=$(i).value;$(i).innerHTML=`<option value="">${l}</option>`+a.map(([x,y])=>`<option value="${esc(x)}" ${x===v?'selected':''}>${esc(y)}</option>`).join('')}
  for(const b of $('tabs').querySelectorAll('[data-t]')){b.setAttribute('aria-selected',b.dataset.t===tab);if(b.dataset.t===tab)b.setAttribute('aria-current','page');else b.removeAttribute('aria-current')}for(const i of['gantt','check','log','note'])$(i).hidden=i!==tab;$('tools').querySelectorAll('input,select,#now,#fold').forEach(x=>x.hidden=tab!=='gantt');
- ({gantt,check,log:logs,note})[tab]();if(first&&tab==='gantt'){first=false;toNow()}}
-$('tabs').onclick=e=>{const b=e.target.closest('[data-t]');if(!b||!cur)return;if(noteEd)return toast('기준·가정 편집을 저장하거나 취소한 뒤 옮기세요.');tab=b.dataset.t;$('main').scrollTo(0,0);if(tab==='gantt')first=true;render()};
-for(const i of['q','fc','fo','fs'])$(i).addEventListener('input',()=>cur&&gantt());
-$('zm').onchange=()=>{px=+$('zm').value;ls.set('zm',px);if(cur){gantt();toNow()}};{const z=ls.get('zm');if(['5.2','8','13'].includes(z)){$('zm').value=z;px=+z}}
+ ({gantt,check,log:logs,note})[tab]();if(first&&tab==='gantt'){first=false;pos?$('main').scrollTo(...pos):toNow()}}
+$('tabs').onclick=e=>{const b=e.target.closest('[data-t]');if(!b||!cur)return;if(noteEd)return toast('기준·가정 편집을 저장하거나 취소한 뒤 옮기세요.');saveView();tab=b.dataset.t;$('main').scrollTo(0,0);render();if(tab==='gantt'&&pos)$('main').scrollTo(...pos);saveView()};
+for(const i of['q','fc','fo','fs'])$(i).addEventListener('input',()=>{if(cur){gantt();saveSoon()}});
+$('zm').onchange=()=>{px=+$('zm').value;if(cur){gantt();toNow();saveView()}};
+$('main').addEventListener('scroll',()=>{if(tab==='gantt')saveSoon()},{passive:true});addEventListener('pagehide',saveView);
 let day=today();setInterval(()=>{if(day!==today()){day=today();if($('pn').hidden)render()}},6e4);
 // ===== 엑셀 =====
 const lib=()=>window.ExcelJS?Promise.resolve():new Promise((r,j)=>{const s=document.createElement('script');s.src='exceljs.min.js';s.onload=r;s.onerror=j;document.head.append(s)});
@@ -252,5 +263,6 @@ function book(){const wb=new ExcelJS.Workbook(),ws=wb.addWorksheet('간트차트
  const n=wb.addWorksheet('기준·가정');n.getColumn(1).width=130;cur.notes.forEach(x=>{const c=n.addRow(['■ '+x]).getCell(1);c.font=font({size:10});c.alignment={wrapText:true,vertical:'top'}});return wb}
 $('xl').onclick=async()=>{const b=$('xl');b.disabled=true;b.textContent='만드는 중';try{await lib();saveFile(`${cur.fileName||'구축일정_간트'}_${today().replaceAll('-','')}.xlsx`,await book().xlsx.writeBuffer(),'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')}catch(e){console.error(e);toast('엑셀을 만들지 못했습니다. 다시 시도하세요.')}b.disabled=false;b.textContent='엑셀 내려받기'};
 // ===== 시작 =====
-{const tk=ls.get('token');let c={};try{c=JSON.parse(ls.get('conn'))||{}}catch{}if(tk&&c.owner){connect();open_({...c,token:tk},false,true)}else connect()}
+for(const k of['token','conn','shut','zm'])ls.del(k); // 이전 버전이 남긴 값 정리
+{const k=ls.get('key'),n=ls.get('name');if(ACC?.data&&k&&n){$('conn').innerHTML='<p>일정을 불러오는 중입니다.</p>';enter(k,n)}else connect()}
 }
