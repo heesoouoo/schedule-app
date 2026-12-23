@@ -1,0 +1,256 @@
+'use strict';
+{
+const $=i=>document.getElementById(i),esc=s=>String(s??'').replace(/[&<>"']/g,c=>'&#'+c.charCodeAt(0)+';');
+const clone=o=>JSON.parse(JSON.stringify(o)),same=(a,b)=>JSON.stringify(a)===JSON.stringify(b);
+// ===== 날짜 =====
+const dn=s=>{const[y,m,d]=s.split('-').map(Number);return Date.UTC(y,m-1,d)/864e5},ds=n=>new Date(n*864e5).toISOString().slice(0,10),dow=n=>(n+4)%7;
+const md=s=>+s.slice(5,7)+'/'+ +s.slice(8),rng=g=>g.map(([a,b])=>md(a)+'~'+md(b)).join(', ');
+const today=()=>{const d=new Date();return d.getFullYear()+'-'+String(d.getMonth()+1).padStart(2,'0')+'-'+String(d.getDate()).padStart(2,'0')};
+let hol=new Map();
+const off=n=>dow(n)%6===0||hol.has(ds(n)),wds=(a,b)=>{let c=0;for(let i=a;i<=b;i++)if(!off(i))c++;return c};
+const step=(n,k)=>{const s=Math.sign(k);while(k){n+=s;if(!off(n))k-=s}return n},fwd=n=>{while(off(n))n++;return n},back=n=>{while(off(n))n--;return n};
+const moveSeg=([a,b],k)=>{const A=dn(a),L=Math.max(1,wds(A,dn(b))),s=k?step(k>0?back(A):fwd(A),k):A;return[ds(s),ds(step(fwd(s),L-1))]};
+const wdiff=(a,b)=>{const x=dn(a),y=dn(b);return y>=x?wds(x+1,y):-wds(y+1,x)};
+// ===== 상태 =====
+let srv=null,sha='',cur=null,queue=[],undo=[],be=null,ro=false,me='',commits=[],T=[],M=[],G=[],F=[],tab='gantt',draft=null,first=true,noteEd=false,drag=null,px=5.2,x0=0,W=0;
+const ls={get(k){try{return localStorage.getItem('sched-'+k)??sessionStorage.getItem('sched-'+k)}catch{return null}},set(k,v,s){try{(s?sessionStorage:localStorage).setItem('sched-'+k,v)}catch{}},del(k){try{localStorage.removeItem('sched-'+k);sessionStorage.removeItem('sched-'+k)}catch{}}};
+let shut;try{shut=new Set(JSON.parse(ls.get('shut')))}catch{shut=null}
+if(!ls.get('shut'))shut=null;
+const grp=id=>G.find(g=>g.id===id),gi=id=>G.findIndex(g=>g.id===id);
+const ocol=o=>{const c=cur?.orgColors?.[o];return/^#[0-9a-f]{6}$/i.test(c||'')?c:''};
+const isF=t=>t.org.startsWith('재단'),isB=t=>t.org==='구축사',col=t=>isF(t)?'#A6A6A6':ocol(t.org)?ocol(t.org):isB(t)?grp(t.cat)?.color||'#595959':'#2F9C95';
+const nm=t=>`[${t.cat}] ${t.name}`,st=t=>t.segs[0][0],en=t=>t.segs[t.segs.length-1][1],moved=t=>!t.isNew&&!same(t.segs,t.plan),live=t=>t.st!=='완료'&&t.st!=='대체';
+const auto=t=>{const e=wdiff(t.plan[t.plan.length-1][1],en(t)),s=wdiff(t.plan[0][0],st(t)),w=(n,x)=>Math.abs(n)+'일 '+x;return e?w(e,e>0?'연기':'당김'):s?'시작 '+w(s,s>0?'연기':'당김'):'구간 조정'};
+const adj=t=>t.isNew?t.adj||'추가':t.adj!==t.adj0?t.adj:moved(t)?auto(t):t.adj;
+const need=(t,D=today())=>!live(t)?'':en(t)<D?'완료 확인':t.st==='예정'&&st(t)<=D?'착수 확인':'';
+const rep=t=>live(t)&&/(회신|결정|처리) 필요/.test(adj(t));
+const linked=t=>t.cc?T.filter(x=>x.id!==t.id&&x.cc===t.cc&&same(x.segs,t.segs)):[],twins=t=>t.cc?T.filter(x=>x.id!==t.id&&x.cc===t.cc&&x.name===t.name):[];
+const sorted=d=>d.tasks.filter(t=>!t.del).sort((a,b)=>d.groups.findIndex(g=>g.id===a.cat)-d.groups.findIndex(g=>g.id===b.cat)||a.ord-b.ord);
+// ===== 변경 연산: 작업 필드 단위로 저장해 여러 사람의 수정을 합침 =====
+// {c:'tasks',id,set,was} | {c:'tasks',add} | {c:'notes',set,was} | {c:'acks',id,set,was}
+const pick=(o,ks)=>Object.fromEntries(ks.map(k=>[k,o[k]??null]));
+const edOp=(c,o,set)=>({c,id:o.id,set,was:pick(o,Object.keys(set))});
+function apply(d,ops,strict){const bad=[];for(const o of ops){
+  if(o.add){const i=d.tasks.findIndex(t=>t.id===o.add.id);if(i<0)d.tasks.push(clone(o.add));continue}
+  if(o.c==='notes'){if(strict&&!same(d.notes,o.was)&&!same(d.notes,o.set))bad.push('기준·가정');else d.notes=clone(o.set);continue}
+  if(o.c==='acks'){if(o.set)d.acks[o.id]=o.set;else delete d.acks[o.id];continue}
+  const x=d[o.c].find(x=>x.id===o.id);if(!x){bad.push(o.id);continue}
+  if(strict&&Object.keys(o.set).some(k=>!same(x[k]??null,o.was[k]??null)&&!same(x[k]??null,o.set[k]??null))){bad.push(x.name||x.title);continue}
+  Object.assign(x,clone(o.set))}return bad}
+const invert=ops=>ops.map(o=>o.add?{c:'tasks',id:o.add.id,set:{del:true},was:{del:null}}:{...o,set:o.was,was:o.set}).reverse();
+const rebuild=()=>{cur=clone(srv);for(const q of queue)apply(cur,q.ops);render()};
+let tm;const toast=s=>{const e=$('toast');e.textContent=s;e.hidden=false;clearTimeout(tm);tm=setTimeout(()=>e.hidden=true,5000)};
+const sync=s=>$('sync').textContent=s;
+function save(ops,msg,opt={}){if(ro){toast('읽기 전용입니다. 저장소 쓰기 권한이 필요합니다.');return false}if(!ops.length)return true;
+ queue.push({ops:clone(ops),msg,undo:!opt.undo});rebuild();if(!opt.quiet)toast(msg);pump();return true}
+let pumping=false;
+async function pump(){if(pumping)return;pumping=true;
+ while(queue.length){const q=queue[0];sync('저장 중');try{
+   for(let n=0;;n++){const d=clone(srv),bad=apply(d,q.ops,true);
+    if(bad.length){queue.shift();rebuild();toast(`다른 사람이 먼저 고친 항목이라 저장하지 않았습니다: ${bad.slice(0,3).join(', ')}. 최신 내용을 확인하고 다시 수정하세요.`);break}
+    try{const s=await be.put(d,sha,q.msg);srv=d;sha=s;queue.shift();if(q.undo){undo.push(q);$('undo').disabled=false}rebuild();break}
+    catch(e){if((e.status===409||e.status===422)&&n<5){await new Promise(r=>setTimeout(r,200+Math.random()*500*(n+1)));await pull(true);continue}throw e}}
+  }catch(e){queue=[];rebuild();toast(errText(e));sync('저장 실패');pumping=false;if(e.status===401)logout('토큰이 만료됐거나 취소됐습니다. 새 토큰으로 다시 연결하세요.');return}}
+ pumping=false;sync(stamp())}
+const stamp=()=>be?.kind==='file'?'파일로 여는 중 (GitHub에 저장되지 않음)':`${me} · ${new Date().toLocaleTimeString('ko-KR',{hour:'numeric',minute:'2-digit'})} 동기화${ro?' · 읽기 전용':''}`;
+const errText=e=>e.status===403?(/rate limit/i.test(e.message)?'GitHub 요청 한도를 넘었습니다. 잠시 뒤 다시 시도하세요.':'저장 권한이 없습니다. 토큰의 Contents 권한이 Read and write인지 확인하세요.'):e.status===404?'저장소나 파일을 찾지 못했습니다. 주소와 토큰 권한을 확인하세요.':e.status===401?'토큰이 맞지 않거나 만료됐습니다.':e.status===409||e.status===422?'동시에 저장하는 사람이 많아 저장하지 못했습니다. 다시 시도하세요.':e.status?`GitHub 오류 ${e.status}: ${e.message}`:e.message&&e.name!=='TypeError'?e.message:'GitHub에 연결하지 못했습니다. 네트워크를 확인하세요. 저장되지 않은 수정은 취소됐습니다.';
+async function pull(force){if(!be||be.kind==='file'||(pumping&&!force))return;const r=await be.load();if(!force&&(pumping||queue.length))return;if(r.sha!==sha){srv=r.doc;sha=r.sha;rebuild()}else if(force)srv=r.doc}
+$('undo').onclick=()=>{const u=undo.pop();$('undo').disabled=!undo.length;if(u)save(invert(u.ops),'되돌림: '+u.msg,{undo:true})};
+// ===== GitHub =====
+// 작업 하나를 한 줄에 적어 커밋 diff를 읽기 쉽게 함
+const dump=d=>'{\n'+Object.entries(d).map(([k,v])=>JSON.stringify(k)+':'+(Array.isArray(v)&&v.length?'[\n'+v.map(x=>JSON.stringify(x)).join(',\n')+'\n]':JSON.stringify(v))).join(',\n')+'\n}\n';
+const b64=s=>{const b=new TextEncoder().encode(s);let r='';for(let i=0;i<b.length;i+=8192)r+=String.fromCharCode(...b.subarray(i,i+8192));return btoa(r)};
+const unb=s=>new TextDecoder().decode(Uint8Array.from(atob(s.replace(/\s/g,'')),c=>c.charCodeAt(0)));
+function valid(d){const D=/^\d{4}-\d\d-\d\d$/;if(d?.schema!==1||!Array.isArray(d.tasks)||!Array.isArray(d.groups)||!Array.isArray(d.milestones)||!Array.isArray(d.notes))throw Error('일정 파일 형식이 아닙니다.');
+ const g=new Set(d.groups.map(g=>g.id));if(d.groups.some(g=>!/^#[0-9a-f]{6}$/i.test(g.color)||!/^#[0-9a-f]{6}$/i.test(g.light)))throw Error('그룹 색상 값이 잘못됐습니다.');
+ for(const t of d.tasks)if(!t.id||!g.has(t.cat)||!Array.isArray(t.segs)||!t.segs.length||!Array.isArray(t.base)||[...t.segs,...t.base,...(t.plan||[])].flat().some(x=>!D.test(x)))throw Error(`일정 파일의 작업 ${t.id||'?'}에 잘못된 값이 있습니다.`);
+ if(d.milestones.some(m=>!D.test(m.date)))throw Error('마일스톤 날짜가 잘못됐습니다.');d.acks??={};d.holidays??={};return d}
+const enc=p=>p.split('/').map(encodeURIComponent).join('/');
+function github(c){const R=`/repos/${encodeURIComponent(c.owner)}/${encodeURIComponent(c.repo)}`,call=async(p,o={})=>{const r=await fetch('https://api.github.com'+p,{cache:'no-cache',...o,headers:{Accept:'application/vnd.github+json','X-GitHub-Api-Version':'2022-11-28',Authorization:'Bearer '+c.token}});const j=await r.json().catch(()=>({}));if(!r.ok)throw Object.assign(Error(j.message||r.statusText),{status:r.status});return j};
+ return{kind:'github',user:()=>call('/user'),repo:()=>call(R),
+  async load(){const j=await call(`${R}/contents/${enc(c.path)}?ref=${encodeURIComponent(c.branch)}`);return{doc:valid(JSON.parse(unb(j.content))),sha:j.sha}},
+  async put(d,s,m){const j=await call(`${R}/contents/${enc(c.path)}`,{method:'PUT',body:JSON.stringify({message:m.length>180?m.slice(0,177)+'...\n\n'+m:m,content:b64(dump(d)),sha:s,branch:c.branch})});return j.content.sha},
+  commits:()=>call(`${R}/commits?path=${encodeURIComponent(c.path)}&sha=${encodeURIComponent(c.branch)}&per_page=50`)}}
+const local=()=>({kind:'file',log:[],async put(d,s,m){this.log.unshift({commit:{message:m,author:{name:'이 화면',date:new Date().toISOString()}}});return 'f'+Math.random()},async commits(){return this.log}});
+const saveFile=(name,data,type)=>{const a=document.createElement('a'),u=URL.createObjectURL(new Blob([data],{type}));a.href=u;a.download=name;document.body.append(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(u),2e4)};
+$('js').onclick=()=>saveFile('schedule.json',dump(cur),'application/json');
+// ===== 연결 =====
+function connect(err=''){const c={...window.SCHEDULE_CONFIG},s=(()=>{try{return JSON.parse(ls.get('conn'))||{}}catch{return{}}})(),v={owner:c.owner||s.owner||'',repo:c.repo||s.repo||'schedule-data',branch:c.branch||s.branch||'main',path:c.path||s.path||'schedule.json'};
+ document.body.className='off';for(const i of['gantt','check','log','note'])$(i).hidden=true;$('conn').hidden=false;$('ttl').textContent='구축 일정 점검판';
+ $('conn').innerHTML=`<h2>GitHub 저장소에 연결</h2><p>일정은 비공개 저장소의 파일 하나에 저장되고, 수정할 때마다 본인 이름의 커밋으로 남습니다.</p>${err?`<p class="err" role="alert">${esc(err)}</p>`:''}<form id="cf">
+ ${v.owner?`<p><b>${esc(v.owner)}/${esc(v.repo)}</b> 저장소의 ${esc(v.path)}</p>`:''}<details ${v.owner?'':'open'}><summary>저장소 위치</summary><label class="f"><span>조직 또는 계정</span><input id="c-owner" value="${esc(v.owner)}" autocomplete="off" required></label><label class="f"><span>저장소</span><input id="c-repo" value="${esc(v.repo)}" required></label><div class="two"><label class="f"><span>브랜치</span><input id="c-branch" value="${esc(v.branch)}" required></label><label class="f"><span>파일</span><input id="c-path" value="${esc(v.path)}" required></label></div></details>
+ <label class="f"><span>개인 액세스 토큰</span><input id="c-token" type="password" autocomplete="off" required><small>GitHub의 Fine-grained token에서 이 저장소만 고르고 Contents 권한을 Read and write로 준 토큰입니다. 각자 자기 토큰을 씁니다.</small></label>
+ <label class="ck"><input type="checkbox" id="c-keep"><span>이 브라우저에 토큰 기억하기 (공용 PC에서는 켜지 마세요)</span></label><button class="b p" id="c-go">연결</button> <a href="https://github.com/settings/personal-access-tokens/new" target="_blank" rel="noopener noreferrer" style="margin-left:10px">토큰 만들기</a></form>
+ <hr><p>연결 없이 schedule.json을 열어 살펴볼 수도 있습니다. 이때 고친 내용은 GitHub에 저장되지 않습니다.</p><label class="f"><span>schedule.json 열기</span><input type="file" id="c-file" accept=".json,application/json"></label>`;
+ $('cf').onsubmit=e=>{e.preventDefault();const o={};for(const k of['owner','repo','branch','path','token'])o[k]=$('c-'+k).value.trim();open_(o,$('c-keep').checked)};
+ $('c-file').onchange=async e=>{try{srv=valid(JSON.parse(await e.target.files[0].text()));be=local();sha='file';me='';ro=false;start()}catch(x){connect(x.message)}}}
+async function open_(c,keep,saved){const b=$('c-go');if(b){b.disabled=true;b.textContent='연결하는 중'}
+ try{const g=github(c),[u,r,l]=await Promise.all([g.user(),g.repo(),g.load()]);be=g;me=u.login;ro=r.permissions?.push===false||!!r.archived;srv=l.doc;sha=l.sha;if(!saved){const{token,...o}=c;ls.del('token');ls.set('conn',JSON.stringify(o));ls.set('token',token,!keep)}start()}
+ catch(e){if(e.status===401)ls.del('token');connect(errText(e))}}
+const start=()=>{queue=[];undo=[];commits=[];first=true;$('undo').disabled=true;$('conn').hidden=true;$('conn').innerHTML='';document.body.className='';$('js').hidden=be.kind!=='file';$('out').textContent=be.kind==='file'?'닫기':'연결 끊기';sync(stamp());
+ if(!shut)shut=new Set(srv.groups.map(g=>'c:'+g.id));rebuild()};
+function logout(m){ls.del('token');be=null;srv=cur=null;queue=[];close();connect(typeof m==='string'?m:'')}
+$('out').onclick=()=>{if(pumping)return toast('저장이 끝난 뒤 다시 누르세요.');logout()};
+const poll=()=>{if(document.hidden||!be||be.kind==='file'||pumping||drag)return;pull().then(()=>{if(!pumping)sync(stamp())}).catch(e=>e.status===401?logout('토큰이 만료됐거나 취소됐습니다. 새 토큰으로 다시 연결하세요.'):sync('동기화 실패, 다시 시도하는 중'))};
+setInterval(poll,3e4);addEventListener('focus',poll);addEventListener('beforeunload',e=>{if(queue.length)e.preventDefault()});
+// ===== 점검 규칙 =====
+const RULES={over:['종료일이 지났는데 완료 확인이 안 된 작업','실제로 끝났으면 완료로 체크하고, 아니면 날짜를 고치세요.'],start:['시작일이 됐는데 착수 확인이 안 된 작업','상태를 ‘진행 중’으로 바꾸거나 시작일을 고치세요.'],reply:['회신·결정·처리를 기다리는 작업','조정 열이 ‘회신 필요’, ‘결정 필요’, ‘처리 필요’인 작업입니다. 처리되면 완료로 체크하세요.'],late:['그룹의 오픈일 뒤에 끝나는 작업','그룹마다 연결된 마일스톤 날짜와 비교합니다.'],dev:['통합테스트 시작 뒤까지 남는 개발·적재 작업','①~⑦ 단계와 개발·구현·연계·적재 작업을 1·2차와 3차 통합테스트 시작일에 비교합니다.'],unit:['품질진단이 끝나기 전에 닫히는 단위테스트','⑦에서 나온 결함을 단위테스트가 받아주지 못할 수 있습니다.'],src:['원천 제공이 끝나기 전에 시작하는 ODS 적재','제공·변환·업로드 작업의 종료일을 ③의 시작일과 비교합니다.'],order:['앞 단계보다 먼저 시작하거나 끝나는 단계','①→②→③→⑥→⑦→⑧, ④→⑤→⑥ 순서로 봅니다. 기간이 겹치는 것은 교차 모델이라 문제로 보지 않습니다.'],cc:['카테고리마다 기간이 달라진 공통코드 작업','공통코드 작업은 모든 카테고리가 같은 기간을 씁니다.'],test:['2주에 못 미치는 통합테스트','휴일을 뺀 근무일 10일을 기준으로 봅니다.'],mile:['마일스톤과 날짜가 다른 작업',''],hol:['휴일에 시작하거나 끝나는 작업','아직 시작하지 않은 작업만 봅니다.']};
+function checks(d,D=today()){const T=sorted(d),M=d.milestones,o=[],ix={},add=(r,t,m)=>{const q=t.cc?r+t.cc+t.name+m:'';if(q&&ix[q]){ix[q].cats.push(t.cat);return}const f={r,id:t.id,t,name:t.name,cats:[t.cat],org:t.org,m,k:r+'-'+t.id,sig:m+'|'+rng(t.segs)};if(q)ix[q]=f;o.push(f)};
+ const by={},test={};for(const t of T){const n=t.parent||t.cc?0:'①②③④⑤⑥⑦⑧'.indexOf(t.name[0])+1,b=by[t.cat]??={};if(n)b[n]??=t;if(/^단위테스트/.test(t.name))b.u??=t;if(/^3차 통합테스트/.test(t.name))test.m4=t;else if(/통합테스트/.test(t.name)&&t.cat==='공통')test.m3??=t}
+ for(const t of T){if(!live(t))continue;const s=st(t),e=en(t),q=need(t,D),g=d.groups.find(g=>g.id===t.cat),due=M.find(m=>m.id===g?.due),ts=test[g?.due];
+  if(q==='완료 확인')add('over',t,`${md(e)} 종료 예정이었음`);else if(q)add('start',t,`${md(s)} 시작, ${md(e)} 종료 예정`);
+  if(/(회신|결정|처리) 필요/.test(t.adj))add('reply',t,`${t.adj}, ${rng(t.segs)}`);
+  if(due&&e>due.date)add('late',t,`${md(e)} 종료, ${due.name} ${md(due.date)}`);
+  else if(ts&&live(ts)&&e>=st(ts)&&!isF(t)&&!/오픈/.test(t.name)&&(/^[①-⑦]/.test(t.name)||/개발|구현|연계|적재|임베딩|결합/.test(t.name)))add('dev',t,`${md(e)} 종료, ‘${ts.name}’는 ${md(st(ts))} 시작`);
+  if(/통합테스트/.test(t.name)){const w=t.segs.reduce((a,[x,y])=>a+wds(dn(x),dn(y)),0);if(w<10)add('test',t,`${rng(t.segs)} 중 실제 근무일 ${w}일`)}
+  if(s>=D){const h=[...new Set(t.segs.flat())].filter(x=>off(dn(x)));if(h.length)add('hol',t,h.map(x=>md(x)+' '+(hol.get(x)||'주말')).join(', '))}}
+ for(const c in by){const b=by[c];if(b.u&&b[7]&&live(b.u)&&en(b.u)<en(b[7]))add('unit',b.u,`${md(en(b.u))} 종료, ⑦ 품질진단은 ${md(en(b[7]))} 종료`);
+  if(b[3]&&live(b[3])){const p=T.filter(p=>p.cat===c&&!p.cc&&!isB(p)&&/제공|변환|업로드$/.test(p.name)&&!/샘플|확정/.test(p.name)&&live(p)&&en(p)>=st(b[3]));if(p.length)add('src',b[3],`${md(st(b[3]))} 적재 시작, ${p.map(p=>`‘${p.name}’ ${md(en(p))} 종료`).join(', ')}`)}
+  for(const[x,y]of[[1,2],[2,3],[3,6],[6,7],[7,8],[4,5],[5,6]])if(b[x]&&b[y]&&live(b[y])&&(st(b[y])<st(b[x])||en(b[y])<en(b[x])))add('order',b[y],`${rng(b[y].segs)}, 앞 단계 ‘${b[x].name}’은 ${rng(b[x].segs)}`)}
+ for(let i=1;i<7;i++){const a=T.filter(t=>t.cc===i),c={};a.forEach(t=>(c[rng(t.segs)]??=[]).push(t));const k=Object.keys(c);if(k.length>1)add('cc',a[0],k.map(x=>`${x} (${c[x].map(t=>t.cat).join(', ')})`).join(' / '))}
+ for(const m of M){if(!m.match)continue;let re;try{re=new RegExp(m.match)}catch{continue}for(const t of T)if(re.test(t.name)&&en(t)!==m.date)add('mile',t,`${md(en(t))} 종료, 마일스톤 ‘${m.name}’은 ${md(m.date)}`)}
+ return o}
+const acked=f=>cur.acks[f.k]?.sig===f.sig,opened=()=>F.filter(f=>!acked(f));
+const doneSet=(t,on)=>on?{st:'완료',done:today()}:{st:st(t)<=today()?'진행 중':'예정',done:''};
+const tickOps=(t,set)=>[t,...twins(t)].map(x=>edOp('tasks',x,set));
+// ===== 간트 =====
+const filt=()=>$('q').value.trim()||$('fc').value||$('fo').value||$('fs').value;
+const vis=()=>{const q=$('q').value.trim().toLowerCase(),c=$('fc').value,o=$('fo').value,s=$('fs').value;return T.filter(t=>(!q||(t.name+' '+t.org+' '+(t.memo||'')+' '+t.no).toLowerCase().includes(q))&&(!c||t.cat===c)&&(!o||(o==='재단*'?isF(t):t.org===o))&&(!s||(s==='need'?need(t):s==='rep'?rep(t):s==='mv'?moved(t)||t.isNew:t.st===s)))};
+function range(){const a=[...T.flatMap(t=>[...t.segs.flat(),...t.base.flat()]),...M.map(m=>m.date)].map(dn);let x=Math.min(...a),y=Math.max(...a);return[x-(dow(x)+6)%7,y+7-(dow(y)+6)%7]}
+const uniq=l=>{const s=new Set;return l.filter(t=>!t.cc||!s.has(t.cc+t.name)&&s.add(t.cc+t.name))};
+const saveShut=()=>ls.set('shut',JSON.stringify([...shut]));
+function gantt(){const D=today(),dd=dn(D),V=vis(),all=!!filt();let b;[x0,b]=range();W=(b-x0)*px;const X=s=>(dn(s)-x0)*px,w=(a,e)=>(dn(e)-dn(a)+1)*px,isShut=k=>!all&&shut.has(k),PAD=360;
+ let h='';const U=uniq(V.filter(t=>t.st!=='대체'));for(let i=x0,lm='';i<b;i+=7){const s=ds(i),m=s.slice(0,7);if(m!==lm){const one=i+7<b&&ds(i+7).slice(0,7)!==m;h+=`<span class="mo" style="left:${(i-x0)*px}px">${one?'':s.slice(2,4)+'년 '}${+m.slice(5)}월</span>`;lm=m}
+  const n=U.filter(t=>t.segs.some(([p,q])=>dn(p)<i+7&&dn(q)>=i)).length;h+=`<span class="wk${dd>=i&&dd<i+7?' now':''}" style="left:${(i-x0)*px}px;width:${7*px}px">${md(s)}</span><span class="ct" title="${md(s)} 주 ${n}건" style="left:${(i-x0)*px}px;width:${7*px-1}px;background:color-mix(in srgb,#005ca1 ${Math.min(40,n)}%,var(--bg))">${n||''}</span>`}
+ let L='';for(const[d]of hol)if(dn(d)>=x0&&dn(d)<b)L+=`<div class="ly ho" style="left:calc(var(--L) + ${X(d)}px);width:${px}px"></div>`;
+ if(dd>=x0&&dd<b)L+=`<div class="ly td" style="left:calc(var(--L) + ${(dd-x0+.5)*px}px)"></div>`;for(const id of['m3','m4']){const m=M.find(m=>m.id===id);if(m)L+=`<div class="ly gl" style="left:calc(var(--L) + ${X(m.date)+px}px);${id==='m4'?'opacity:.45':''}"></div>`}
+ const grid=`width:${W}px;background-image:linear-gradient(90deg,var(--line) 1px,transparent 1px);background-size:${7*px}px 100%`,ms=isShut('g:ms');
+ let R=`<div class="row cat${ms?' shutg':''}" data-c="g:ms" style="--c:#33414e"><div class="l"><button class="tg" aria-expanded="${!ms}"><span class="cv"></span><div><b>마일스톤</b></div><i>${M.length}건</i></button></div><div class="tr" style="width:${W+PAD}px"></div></div>`;
+ if(!ms)for(const m of[...M].sort((a,b)=>a.date<b.date?-1:1))R+=`<div class="row ms"><div class="l"><button data-m="${esc(m.id)}">${esc(m.name)}${m.scope?` (${esc(m.scope)})`:''}</button></div><div class="tr" style="${grid}"><button data-m="${esc(m.id)}" aria-label="${esc(m.name)} ${md(m.date)}" style="left:${X(m.date)+px/2-6}px">${md(m.date)}${m.date!==m.plan?` (v2안 ${md(m.plan)})`:''}</button></div></div>`;
+ const row=(t,kid,kids)=>{const q=need(t,D),e=Math.max(...[...t.segs,...t.base].map(g=>dn(g[1])))+1,k='p:'+t.id;return`<div class="row${t.st==='완료'?' done':t.st==='대체'?' sup':q==='완료 확인'?' late':''}${kid?' kid':''}" data-id="${esc(t.id)}"><div class="l"><label><input type="checkbox" data-k ${t.st==='완료'?'checked':''} ${ro||t.st==='대체'?'disabled':''} aria-label="${esc(t.name)} 완료"></label><button class="nm" data-o title="${esc(t.name)}"><b>${esc(t.name)}</b><small>${q?`<i>${q}</i> · `:rep(t)?`<i>${esc(adj(t))}</i> · `:t.st==='진행 중'?'진행 중 · ':t.st==='대체'?'재계획됨 · ':''}${esc(t.org)}${t.memo?' · 메모':''}</small></button>${kids?`<button class="pc" data-c="${esc(k)}" aria-expanded="${!isShut(k)}" aria-label="세부 작업 ${kids}건 접기/펼치기" title="세부 작업 ${kids}건"><span class="cv"></span></button>`:''}</div><div class="tr" style="${grid}">`
+  +t.base.filter(g=>!t.segs.some(x=>same(x,g))).map(([p,z])=>`<div class="ba" title="기존 WBS v1.7 ${md(p)}~${md(z)}" style="left:${X(p)}px;width:${w(p,z)}px"></div>`).join('')
+  +t.segs.map(([p,z],i)=>`<button class="br" data-s="${i}" aria-label="${esc(t.name)} ${md(p)}~${md(z)}" style="--c:${col(t)};left:${X(p)}px;width:${w(p,z)}px">${t.st==='완료'?'✓':''}</button>`).join('')
+  +`<span class="tx" style="left:${(e-x0)*px+7}px">${rng(t.segs)}${moved(t)||t.isNew?` <b>${esc(adj(t))}</b>`:''}</span></div></div>`};
+ const bar=l=>{const s=l.map(st).sort()[0],e=l.map(en).sort().at(-1),n=l.filter(t=>t.st!=='대체'),p=n.length?n.filter(t=>t.st==='완료').length/n.length*100:0;return[`<div class="sm" style="left:${X(s)}px;width:${w(s,e)}px"><u style="width:${p}%"></u></div>`,X(e)+px+8,`${md(s)}~${md(e)}`]};
+ for(const g of G){const a=V.filter(t=>t.cat===g.id);if(!a.length)continue;const k='g:'+g.id,sh=isShut(k),n=a.filter(t=>t.st!=='대체'),[B,x,tx]=bar(a);
+  R+=`<div class="row cat${sh?' shutg':''}" data-c="${esc(k)}" style="--c:${g.color}"><div class="l"><button class="tg" aria-expanded="${!sh}"><span class="cv"></span><div><b>${g.no}. ${esc(g.title)}</b><small>${esc(g.desc)}</small></div><i>완료 ${n.filter(t=>t.st==='완료').length}/${n.length}</i></button></div><div class="tr" style="width:${W+PAD}px">${B}<span class="gt" style="left:${x}px">${sh?tx:''}${g.memo?`${sh?' · ':''}메모: ${esc(g.memo.replace(/\n/g,', '))}`:''}</span></div></div>`;
+  if(sh)continue;const main=a.filter(t=>!t.cc),cc=a.filter(t=>t.cc);
+  for(const t of main){if(t.parent&&main.some(p=>p.id===t.parent)&&isShut('p:'+t.parent))continue;R+=row(t,!!t.parent,main.filter(x=>x.parent===t.id).length)}
+  if(cc.length){const k='c:'+g.id,s=isShut(k),[B,x,tx]=bar(cc);R+=`<div class="row cat sub${s?' shutg':''}" data-c="${esc(k)}" style="--c:${g.color}"><div class="l"><button class="tg" aria-expanded="${!s}"><span class="cv"></span><div>공통코드 작업 (모든 카테고리 같은 기간)</div><i>${cc.filter(t=>t.st==='완료').length}/${cc.length}</i></button></div><div class="tr" style="width:${W+PAD}px">${s?B+`<span class="gt" style="left:${x}px;top:8px">${tx}</span>`:''}</div></div>`;if(!s)for(const t of cc)R+=row(t,true,0)}}
+ if(!V.length)R+='<p class="empty">조건에 맞는 작업이 없습니다.</p>';
+ const ae=document.activeElement,fr=ae?.closest?.('#gantt .row'),fi=fr?.dataset.id,fc=ae?.closest?.('#gantt [data-c]')?.dataset.c,fk=ae?.matches?.('[data-k]')?'[data-k]':ae?.matches?.('.br')?'.br':'[data-o]';
+ $('gantt').innerHTML=`<div class="in" style="width:calc(var(--L) + ${W+PAD}px)"><div class="hd"><div class="hl"><span style="font-weight:600">${V.length}건</span><span>주차별 동시 작업 (공통코드 중복 제외)</span></div><div class="ht2" style="width:${W}px">${h}</div></div>${R}${L}</div>`;
+ $('fold').disabled=all;$('fold').textContent=G.some(g=>!shut.has('g:'+g.id))?'모두 접기':'모두 펼치기';
+ if($('pn').hidden){const q=s=>$('gantt').querySelector(s);(fc?q(`button[data-c="${CSS.escape(fc)}"],[data-c="${CSS.escape(fc)}"] .tg`):fi?q(`[data-id="${CSS.escape(fi)}"] ${fk}`):null)?.focus({preventScroll:true})}}
+$('fold').onclick=()=>{if(G.some(g=>!shut.has('g:'+g.id)))for(const g of G)shut.add('g:'+g.id);else shut.clear();saveShut();gantt();$('main').scrollTop=0};
+const toNow=()=>{$('main').scrollLeft=(dn(today())-x0-10)*px};$('now').onclick=toNow;
+$('gantt').onchange=e=>{const r=e.target.closest('[data-id]');if(!r||!e.target.matches('[data-k]'))return;const t=T.find(t=>t.id===r.dataset.id),on=e.target.checked,o=tickOps(t,doneSet(t,on));if(!save(o,`${nm(t)}: ${on?'완료로 체크':'완료 체크 해제'}${o.length>1?` (같은 공통코드 작업 ${o.length}건)`:''}`))render()};
+let skip=false;
+$('gantt').onclick=e=>{if(skip)return skip=false;const m=e.target.closest('[data-m]');if(m)return mileEdit(m.dataset.m);
+ const c=e.target.closest('[data-c]');if(c){if(filt())return toast('검색이나 필터를 쓰는 동안에는 모두 펼쳐서 보여줍니다.');const k=c.dataset.c;shut.has(k)?shut.delete(k):shut.add(k);saveShut();return gantt()}
+ const r=e.target.closest('[data-id]');if(r&&e.target.closest('.nm,.br'))edit(r.dataset.id)};
+$('gantt').onpointerdown=e=>{const b=e.target.closest('.br');if(!b||ro||e.pointerType==='touch'||e.button)return;const r=b.getBoundingClientRect(),o=e.clientX-r.left,z=Math.min(8,r.width/4),t=T.find(t=>t.id===b.closest('[data-id]').dataset.id);drag={b,t,i:+b.dataset.s,x:e.clientX,m:o<z?'l':o>r.width-z?'r':'m'};b.setPointerCapture(e.pointerId);skip=false};
+$('gantt').onpointermove=e=>{if(!drag)return;const{b,t,i,m}=drag,k=Math.round((e.clientX-drag.x)/px);if(!k&&!drag.on)return;drag.on=true;let[a,z]=t.segs[i],A=dn(a),Z=dn(z);
+ if(m==='m'){const L=Math.max(1,wds(A,Z));if(k){A=k>0?fwd(A+k):back(A+k);Z=step(A,L-1)}}else if(m==='l')A=Math.min(k>0?fwd(A+k):back(A+k),Z);else Z=Math.max(k>0?fwd(Z+k):back(Z+k),A);
+ drag.n=[ds(A),ds(Z)];b.style.left=(A-x0)*px+'px';b.style.width=(Z-A+1)*px+'px';const p=$('tip');p.hidden=false;p.textContent=`${md(ds(A))}~${md(ds(Z))} · 근무일 ${wds(A,Z)}일`;p.style.left=Math.min(e.clientX+12,innerWidth-170)+'px';p.style.top=e.clientY-34+'px'};
+$('gantt').onpointerup=$('gantt').onpointercancel=e=>{if(!drag)return;const{t,i,n,on}=drag;drag=null;$('tip').hidden=true;if(!on)return;skip=true;setTimeout(()=>skip=false,50);
+ if(e.type==='pointercancel'||!n||same(n,t.segs[i]))return render();const g=clone(t.segs);g[i]=n;if(i&&g[i-1][1]>=n[0]||g[i+1]&&g[i+1][0]<=n[1])return toast('같은 작업의 다른 구간과 겹칩니다.'),render();
+ const l=linked(t);save([t,...l].map(x=>edOp('tasks',x,{segs:g})),`${nm(t)}: ${rng(t.segs)} → ${rng(g)}${l.length?` (공통코드라 ${l.length+1}개 카테고리 함께 변경)`:''}`)};
+// ===== 편집 패널 =====
+const FLD=['name','cat','org','adj','segs','st','memo','done'];
+function edit(id){const t=T.find(t=>t.id===id);if(!t)return;draft={id,t:clone(t),old:clone(t),rip:false,link:linked(t).length>0};panel()}
+$('add').onclick=()=>{const s=ds(fwd(dn(today()))),t={name:'',cat:$('fc').value||G[0].id,org:'구축사',adj:'추가',st:'예정',memo:'',done:'',segs:[[s,ds(step(dn(s),4))]]};draft={id:null,nid:'n'+Date.now().toString(36)+Math.random().toString(36).slice(2,6),t,old:clone(t)};panel()};
+const shift=()=>draft.id&&en(draft.t)!==en(draft.old)?wdiff(en(draft.old),en(draft.t)):0;
+const followers=()=>draft.id&&!draft.old.cc?T.filter(x=>x.id!==draft.id&&!x.cc&&x.cat===draft.old.cat&&live(x)&&st(x)>st(draft.old)):[];
+const links=()=>draft.id?linked(draft.old):[];
+function plan(){const{id,t,old,rip,link}=draft;if(!id)return[{c:'tasks',add:{...t,name:t.name.trim(),id:draft.nid,isNew:true,no:Math.max(...cur.tasks.map(t=>t.no||0))+1,ord:1e5+Math.max(...cur.tasks.map(t=>t.no||0)),parent:'',cc:0,plan:[],base:[],prev:'(없음)',adj0:'',diff:'',basis:''}}];
+ const p={},ops=[];for(const k of FLD)if(!same(t[k]??'',old[k]??''))p[k]=t[k];if(Object.keys(p).length)ops.push(edOp('tasks',old,p));if(p.segs&&link)for(const x of links())ops.push(edOp('tasks',x,{segs:t.segs}));
+ if(p.st&&t.cc)for(const x of twins(old))ops.push({c:'tasks',id:x.id,set:{...ops.find(o=>o.id===x.id)?.set,st:t.st,done:t.done},was:pick(x,['segs','st','done'])});const k=shift();if(rip&&k)for(const x of followers())ops.push(edOp('tasks',x,{segs:x.segs.map(g=>moveSeg(g,k))}));return ops}
+const bad=()=>{const g=draft.t.segs;if(!draft.t.name.trim())return'작업명을 입력하세요.';if(!draft.t.org.trim())return'업체를 입력하세요.';for(let i=0;i<g.length;i++){if(!g[i][0]||!g[i][1])return'시작일과 종료일을 입력하세요.';if(g[i][0]<'2020'||g[i][1]>'2040')return'날짜의 연도를 확인하세요.';if(g[i][0]>g[i][1])return'종료일이 시작일보다 빠릅니다.';if(i&&g[i-1][1]>=g[i][0])return'두 구간이 겹치거나 순서가 바뀌었습니다.'}return''};
+const f_=(l,h)=>`<label class="f"><span>${l}</span>${h}</label>`;
+function panel(){const{t,id,old}=draft,P=$('pn'),dis=ro?'disabled':'';P.hidden=false;const sel=(k,a)=>`<select id="p-${k}" data-f="${k}" ${dis}>${a.map(([v,l])=>`<option value="${esc(v)}" ${v===t[k]?'selected':''}>${esc(l)}</option>`).join('')}</select>`;
+ P.innerHTML=`<form><div id="pb"><h2 style="margin-bottom:14px">${id?esc(`${t.no}. ${t.name}`):'작업 추가'}</h2>
+ ${f_('작업명',`<input id="p-name" data-f="name" value="${esc(t.name)}" ${dis}>`)}<div class="two">${f_('카테고리',t.cc?`<input value="${esc(t.cat)}" disabled>`:sel('cat',G.map(g=>[g.id,g.id])))}${f_('업체',`<input id="p-org" data-f="org" list="orgs" value="${esc(t.org)}" ${dis}>`)}</div><datalist id="orgs">${[...new Set(T.map(t=>t.org))].map(o=>`<option value="${esc(o)}">`).join('')}</datalist>
+ ${t.segs.map((g,i)=>`<div class="two">${f_(i?'시작일 (2차 구간)':'시작일',`<input type="date" id="p-a${i}" data-g="${i},0" value="${esc(g[0])}" ${dis}>`)}${f_(i?'종료일 (2차 구간)':'종료일',`<input type="date" id="p-b${i}" data-g="${i},1" value="${esc(g[1])}" ${dis}>`)}</div>`).join('')}
+ <p class="ed" style="margin:-4px 0 14px"><button type="button" class="b" id="p-seg">${t.segs.length<2?'구간 나누기':'2차 구간 삭제'}</button></p><div id="p-rip"></div><div id="p-imp"></div>
+ <div class="two">${f_('상태',sel('st',[['예정','예정'],['진행 중','진행 중'],['완료','완료'],['대체','재계획됨']]))}${f_('완료 확인일',`<input type="date" id="p-done" data-f="done" value="${esc(t.done)}" ${dis}>`)}</div>
+ ${f_('조정 (엑셀의 조정 열)',`<input id="p-adj" data-f="adj" value="${esc(t.adj)}" ${dis}>`)}${f_('메모',`<textarea id="p-memo" data-f="memo" rows="3" ${dis}>${esc(t.memo)}</textarea>`)}
+ ${id&&!t.isNew?`<dl class="bs"><dt>기존 WBS v1.7</dt><dd>${old.base.length?rng(old.base):'없음'}</dd><dt>직전안</dt><dd>${esc(old.prev)}</dd><dt>v2안</dt><dd>${rng(old.plan)}${old.diff&&old.diff!=='유지'?` (${esc(old.diff)})`:''}</dd>${old.basis?`<dt>비고(근거)</dt><dd>${esc(old.basis)}</dd>`:''}</dl>`:''}</div>
+ <footer>${ro?'':'<button class="b p" id="p-save">저장</button>'}<button type="button" class="b" id="p-x">닫기</button><span class="sp"></span>${id?'<button type="button" class="b d ed" id="p-del">삭제</button>':''}</footer></form>`;impact();(t.name?$('p-x'):$('p-name')).focus()}
+function impact(){const e=bad(),k=e?0:shift(),fo=k?followers():[],li=!e&&draft.id&&!same(draft.t.segs,draft.old.segs)?links():[];
+ $('p-rip').innerHTML=(li.length?`<label class="ck"><input type="checkbox" id="p-l" ${draft.link?'checked':''}><span>다른 카테고리의 같은 공통코드 작업 ${li.length}건도 같은 기간으로 변경</span></label>`:'')+(fo.length?`<label class="ck"><input type="checkbox" id="p-r" ${draft.rip?'checked':''}><span>이 작업보다 늦게 시작하는 ${esc(draft.old.cat)} 작업 ${fo.length}건도 근무일 ${Math.abs(k)}일 ${k>0?'뒤로':'앞으로'} 이동 (공통코드 제외)</span></label>`:'');
+ if(ro)return;let h;if(e)h=`<span class="bad">${e}</span>`;else{const d=clone(cur);apply(d,plan());const was=new Set(F.map(f=>f.k)),now=checks(d),nk=new Set(now.map(f=>f.k)),a=now.filter(f=>!was.has(f.k)),z=F.filter(f=>!nk.has(f.k));
+  h=`근무일 ${draft.t.segs.reduce((s,[a,b])=>s+wds(dn(a),dn(b)),0)}일`;if(a.length)h+=`<br><span class="bad">저장하면 새로 생기는 점검 항목 ${a.length}건</span><ul>${a.slice(0,6).map(f=>`<li>${esc(f.name)}: ${esc(RULES[f.r][0])}</li>`).join('')}${a.length>6?`<li>외 ${a.length-6}건</li>`:''}</ul>`;if(z.length)h+=`<br>해소되는 점검 항목 ${z.length}건`}
+ $('p-imp').innerHTML=`<div class="imp">${h}</div>`}
+function close(){$('pn').hidden=true;$('pn').innerHTML='';draft=null}
+$('pn').oninput=e=>{const x=e.target;if(!draft)return;if(x.id==='p-r'){draft.rip=x.checked;return impact()}if(x.id==='p-l'){draft.link=x.checked;return impact()}
+ if(x.dataset.g){const[i,j]=x.dataset.g.split(',');draft.t.segs[i][j]=x.value}else if(x.dataset.f){const k=x.dataset.f;draft.t[k]=x.value;if(k==='st'){draft.t.done=x.value==='완료'?draft.t.done||today():'';$('p-done').value=draft.t.done}}else return;impact()};
+$('pn').onclick=e=>{const i=e.target.id;if(i==='p-x')close();else if(i==='p-seg'){const g=draft.t.segs;if(g.length>1)g.pop();else{const s=step(dn(g[0][1]||today()),6);g.push([ds(s),ds(step(s,4))])}panel()}
+ else if(i==='p-del'){if(e.target.dataset.y){if(save([edOp('tasks',draft.old,{del:true})],`${nm(draft.old)}: 작업 삭제`))close()}else{e.target.dataset.y=1;e.target.textContent='한 번 더 누르면 삭제'}}};
+$('pn').onsubmit=e=>{e.preventDefault();if(e.target.dataset.m){const m=M.find(m=>m.id===e.target.dataset.m),name=$('m-n').value.trim(),date=$('m-d').value;if(!name||!date)return toast('이름과 날짜를 입력하세요.');const s={};if(name!==m.name)s.name=name;if(date!==m.date)s.date=date;if(!Object.keys(s).length||save([edOp('milestones',m,s)],`마일스톤 ${m.name}: ${s.name?`이름을 ${name}(으)로 `:''}${s.date?`${md(m.date)} → ${md(date)}`:''}`))close();return}
+ const b=bad();if(b)return toast(b);const ops=plan(),{old,t,id,link,rip}=draft;if(!ops.length)return close();const l=[];if(!same(old.segs,t.segs))l.push(rng(old.segs)+' → '+rng(t.segs));if(old.st!==t.st)l.push(old.st+' → '+t.st);if(old.name!==t.name)l.push('작업명 변경');if(old.org!==t.org)l.push('업체 변경');if(old.cat!==t.cat)l.push('카테고리 변경');if(old.memo!==t.memo)l.push('메모 수정');if(ops.length>1)l.push(`관련 작업 ${ops.length-1}건 함께 변경`);
+ if(save(ops,id?`${nm(t)}: ${l.join(', ')||'항목 수정'}`:`${nm(t)}: 작업 추가 (${rng(t.segs)})`))close()};
+function mileEdit(id){const m=M.find(m=>m.id===id);draft=null;$('pn').hidden=false;$('pn').innerHTML=`<form data-m="${esc(id)}"><div id="pb"><h2 style="margin-bottom:14px">마일스톤</h2>${f_('이름',`<input id="m-n" value="${esc(m.name)}" ${ro?'disabled':''}>`)}${f_('날짜',`<input type="date" id="m-d" value="${esc(m.date)}" ${ro?'disabled':''}>`)}<p class="bs">v2안 ${md(m.plan)}${m.scope?` · ${esc(m.scope)}`:''}</p></div><footer>${ro?'':'<button class="b p">저장</button>'}<button type="button" class="b" id="p-x">닫기</button></footer></form>`;$('p-x').focus()}
+addEventListener('keydown',e=>{if(e.key==='Escape'&&!$('pn').hidden)close()});
+// ===== 점검 화면 =====
+function check(){const o=opened(),hid=F.filter(acked),[a,b]=range(),wk=[],B=uniq(T.filter(t=>isB(t)&&t.st!=='대체'));for(let i=a;i<b;i+=7)wk.push([i,B.filter(t=>t.segs.some(([p,q])=>dn(p)<i+7&&dn(q)>=i)).length]);const mx=Math.max(...wk.map(w=>w[1]),1),pk=wk.filter(w=>w[1]===mx).map(w=>md(ds(w[0])));
+ let h=`<section><h2>구축사 작업은 ${pk.join(', ')} 주에 ${mx}건으로 가장 많이 겹칩니다</h2><p>그 주에 걸쳐 있는 구축사 작업 수입니다. 카테고리마다 반복 표기된 공통코드 작업은 한 번만 셉니다.</p><div style="padding-top:22px"><div class="ch">${wk.map(([i,n])=>`<div class="${n===mx?'hot':''}" style="height:${n/mx*100}%" title="${md(ds(i))} 주 ${n}건">${n===mx?`<span>${n}</span>`:''}</div>`).join('')}</div><div class="cx">${wk.map(([i],j)=>`<span>${j%5===0?md(ds(i)):''}</span>`).join('')}</div></div></section>`;
+ const mg=G.filter(g=>g.memo);if(mg.length)h+=`<section><h2>엑셀 셀 메모의 목표 시점과 현재 일정</h2><p>메모와 일정 중 어느 쪽이 맞는지는 담당자 판단이 필요합니다.</p><div class="scroll"><table><thead><tr><th>카테고리</th><th>메모</th><th>오픈·최종 완료</th></tr></thead><tbody>${mg.map(g=>{const l=T.filter(t=>t.cat===g.id&&!t.cc&&t.st!=='대체'),e=l.map(en).sort().at(-1);return`<tr><td>${g.no}. ${esc(g.title)}</td><td>${esc(g.memo.replace(/\n/g,', '))}</td><td>${e?md(e):''} ${esc(l.filter(t=>en(t)===e).map(t=>t.name).slice(0,2).join(', '))}</td></tr>`}).join('')}</tbody></table></div></section>`;
+ for(const r in RULES){const l=o.filter(f=>f.r===r);if(!l.length)continue;const bk=r==='over'||r==='start';h+=`<section><div class="sh"><h2>${RULES[r][0]} <span>${l.length}건</span></h2>${bk?`<button class="b ed" data-bulk="${r}">선택 항목 ${r==='over'?'완료':'진행 중'} 처리</button>`:''}</div>${RULES[r][1]?`<p>${RULES[r][1]}</p>`:''}${l.map(f=>`<div class="it">${bk?`<input type="checkbox" class="ed" data-pick="${r}" value="${esc(f.id)}" aria-label="${esc(f.name)} 선택">`:''}<button class="g" data-e="${esc(f.id)}"><b>${esc(f.name)}</b><small>${esc(f.cats.join(', '))} · ${esc(f.org)} · ${esc(f.m)}</small></button>${bk||r==='reply'?'':`<button class="b ed" data-ack="${esc(f.k)}">문제없음</button>`}</div>`).join('')}</section>`}
+ if(!o.length)h+='<section><h2>남은 점검 항목이 없습니다</h2></section>';
+ if(hid.length)h+=`<section><h2>‘문제없음’으로 넘긴 항목 ${hid.length}건</h2><p>해당 날짜가 바뀌면 다시 점검 목록에 나타납니다.</p>${hid.map(f=>`<div class="it"><div class="g"><b>${esc(f.name)}</b><small>${esc(RULES[f.r][0])} · ${esc(f.m)}${cur.acks[f.k].by?' · '+esc(cur.acks[f.k].by):''}</small></div><button class="b ed" data-un="${esc(f.k)}">다시 보기</button></div>`).join('')}</section>`;
+ const p=new Set([...$('check').querySelectorAll('[data-pick]:checked')].map(x=>x.value));$('check').innerHTML=h;for(const x of $('check').querySelectorAll('[data-pick]'))x.checked=p.has(x.value)}
+$('check').onclick=e=>{const d=e.target.closest('button')?.dataset;if(!d)return;if(d.e)return edit(d.e);const f=F.find(f=>f.k===(d.ack||d.un)),was=f&&cur.acks[f.k]||null;
+ if(d.ack)save([{c:'acks',id:f.k,set:{sig:f.sig,by:me},was}],`점검 문제없음: ${nm(f.t)} (${RULES[f.r][0]})`);if(d.un)save([{c:'acks',id:f.k,set:null,was}],`점검 다시 보기: ${nm(f.t)}`);
+ if(d.bulk){const s=[...$('check').querySelectorAll(`[data-pick="${d.bulk}"]:checked`)].map(x=>T.find(t=>t.id===x.value)).filter(Boolean);if(!s.length)return toast('처리할 작업을 먼저 선택하세요.');const ov=d.bulk==='over';save(s.flatMap(t=>tickOps(t,ov?doneSet(t,true):{st:'진행 중'})),`${s.length}건 ${ov?'완료':'진행 중'} 처리: ${s.map(nm).join(', ')}`)}};
+// ===== 변경 내역 =====
+let logAt='';
+function logs(){const mv=T.filter(t=>moved(t)||t.isNew),mm=M.filter(m=>m.date!==m.plan),del=cur.tasks.filter(t=>t.del),n=mv.length+mm.length+del.length,btn=(id,s)=>`<td><button class="b ed" data-rv="${esc(id)}">${s}</button></td>`,v2=T.filter(t=>t.diff&&t.diff!=='유지'),op=$('log').querySelector('details')?.open;
+ $('log').innerHTML=`<section><h2>v2안(12/23) 이후 바뀐 일정 ${n}건</h2>${n?`<div class="scroll"><table><thead><tr><th>작업</th><th>기존 WBS v1.7</th><th>v2안</th><th>현재</th><th>변경</th><th></th></tr></thead><tbody>${mm.map(m=>`<tr><td>마일스톤 ${esc(m.name)}</td><td></td><td class="n">${md(m.plan)}</td><td class="n">${md(m.date)}</td><td class="n">${m.date>m.plan?'연기':'당김'}</td>${btn(m.id,'v2안으로')}</tr>`).join('')}${mv.map(t=>`<tr><td>${esc(t.name)}<br><small>${esc(t.cat)} · ${esc(t.org)}</small></td><td class="n">${t.base.length?rng(t.base):'없음'}</td><td class="n">${t.isNew?'없음':rng(t.plan)}</td><td class="n">${rng(t.segs)}</td><td class="n">${esc(adj(t))}</td>${t.isNew?'<td></td>':btn(t.id,'v2안으로')}</tr>`).join('')}${del.map(t=>`<tr><td>${esc(nm(t))}</td><td></td><td class="n">${t.isNew?'없음':rng(t.plan)}</td><td>삭제됨</td><td>삭제</td>${btn(t.id,'복원')}</tr>`).join('')}</tbody></table></div>`:'<p>아직 옮긴 일정이 없습니다. 간트에서 막대를 끌거나 작업을 눌러 날짜를 고치면 여기에 모입니다.</p>'}</section>
+ <section><h2>수정 기록</h2><p>${be.kind==='file'?'이 화면에서 고친 내용입니다.':'저장소의 최근 커밋 50건입니다.'}</p><div id="cm">${commits.map(c=>{const d=new Date(c.commit.author.date),u=/^https:\/\/github\.com\//.test(c.html_url||'')?c.html_url:'';return`<div class="it"><div class="g"><b>${esc(c.commit.message.split('\n')[0])}</b><small>${isNaN(d)?'':d.toLocaleString('ko-KR',{month:'numeric',day:'numeric',hour:'numeric',minute:'2-digit'})} · ${esc(c.author?.login||c.commit.author.name)}${u?` · <a href="${esc(u)}" target="_blank" rel="noopener noreferrer">GitHub에서 보기</a>`:''}</small></div></div>`}).join('')||'<p>불러오는 중이거나 기록이 없습니다.</p>'}</div></section>
+ <section><details ${op?'open':''}><summary>직전안에서 v2안으로 바뀐 항목과 근거 ${v2.length}건</summary><div class="scroll"><table><thead><tr><th>작업</th><th>직전안</th><th>v2안</th><th>변경</th><th>비고(근거)</th></tr></thead><tbody>${v2.map(t=>`<tr><td>${esc(t.name)}<br><small>${esc(t.cat)} · ${esc(t.org)}</small></td><td>${esc(t.prev)}</td><td class="n">${rng(t.plan)}</td><td>${esc(t.diff)}</td><td style="min-width:260px">${esc(t.basis)}</td></tr>`).join('')}</tbody></table></div></details></section>`;
+ if(logAt!==sha){logAt=sha;be.commits().then(c=>{commits=c;if(tab==='log'&&be)logs()}).catch(()=>{logAt='';toast('수정 기록을 불러오지 못했습니다.')})}}
+$('log').onclick=e=>{const id=e.target.closest('[data-rv]')?.dataset.rv;if(!id)return;const m=M.find(m=>m.id===id);if(m)return save([edOp('milestones',m,{date:m.plan})],`마일스톤 ${m.name}: v2안으로 복귀`);const t=cur.tasks.find(t=>t.id===id);t.del?save([edOp('tasks',t,{del:null})],`${nm(t)}: 작업 복원`):save([edOp('tasks',t,{segs:t.plan,adj:t.adj0})],`${nm(t)}: v2안 일정으로 복귀`)};
+// ===== 기준·가정 =====
+function note(){if(noteEd)return;const c=cur.commonCodes;$('note').innerHTML=`<section><div class="sh"><h2>기준·가정</h2><button class="b ed" data-ne>편집</button></div><ul>${cur.notes.map(n=>`<li>${esc(n)}</li>`).join('')}</ul></section>${c?.length?`<section><h2>공통코드 작업 (모든 카테고리 같은 기간)</h2><p>${esc(cur.commonNote)}</p><div class="scroll"><table style="min-width:1500px"><thead><tr>${c[0].map(x=>`<th>${esc(x)}</th>`).join('')}</tr></thead><tbody>${c.slice(1).map(r=>`<tr>${r.map(x=>`<td>${esc(x)}</td>`).join('')}</tr>`).join('')}</tbody></table></div></section>`:''}`}
+$('note').onclick=e=>{const t=e.target;if(t.matches('[data-ne]')){noteEd=clone(cur.notes);$('note').innerHTML=`<h2>기준·가정</h2><p>한 줄에 한 항목씩 적습니다.</p><textarea id="nt" aria-label="기준·가정">${esc(noteEd.join('\n'))}</textarea><p style="margin-top:12px"><button class="b p" data-ns>저장</button> <button class="b" data-nx>취소</button></p>`;$('nt').focus()}
+ else if(t.matches('[data-ns]')){const l=$('nt').value.split('\n').map(s=>s.trim()).filter(Boolean),was=noteEd;noteEd=false;if(!same(l,was))save([{c:'notes',set:l,was}],'기준·가정 수정');note()}else if(t.matches('[data-nx]')){noteEd=false;note()}};
+// ===== 화면 =====
+function render(){if(!cur||drag)return;hol=new Map(Object.entries(cur.holidays));G=cur.groups;T=sorted(cur);M=cur.milestones;F=checks(cur);const o=opened(),D=today(),nx=[...M].sort((a,b)=>a.date<b.date?-1:1).find(m=>m.date>=D),n=T.filter(t=>t.st!=='대체');
+ document.body.classList.toggle('ro',ro);$('ttl').textContent=cur.title;
+ $('kp').innerHTML=[...(nx?[[`${md(nx.date)} ${nx.name.split(' · ')[0]}까지`,dn(nx.date)-dn(D)+'일']]:[]),['완료 확인',`${n.filter(t=>t.st==='완료').length}/${n.length}`],['점검 항목',o.length]].map(([a,b])=>`<div><dt>${esc(a)}</dt><dd>${b}</dd></div>`).join('');$('cn').textContent=o.length||'';
+ for(const[i,l,a]of[['fc','전체 카테고리',G.map(g=>[g.id,g.id])],['fo','전체 업체',[['재단*','재단 전체'],...[...new Set(T.map(t=>t.org))].map(x=>[x,x])]]]){const v=$(i).value;$(i).innerHTML=`<option value="">${l}</option>`+a.map(([x,y])=>`<option value="${esc(x)}" ${x===v?'selected':''}>${esc(y)}</option>`).join('')}
+ for(const b of $('tabs').querySelectorAll('[data-t]')){b.setAttribute('aria-selected',b.dataset.t===tab);if(b.dataset.t===tab)b.setAttribute('aria-current','page');else b.removeAttribute('aria-current')}for(const i of['gantt','check','log','note'])$(i).hidden=i!==tab;$('tools').querySelectorAll('input,select,#now,#fold').forEach(x=>x.hidden=tab!=='gantt');
+ ({gantt,check,log:logs,note})[tab]();if(first&&tab==='gantt'){first=false;toNow()}}
+$('tabs').onclick=e=>{const b=e.target.closest('[data-t]');if(!b||!cur)return;if(noteEd)return toast('기준·가정 편집을 저장하거나 취소한 뒤 옮기세요.');tab=b.dataset.t;$('main').scrollTo(0,0);if(tab==='gantt')first=true;render()};
+for(const i of['q','fc','fo','fs'])$(i).addEventListener('input',()=>cur&&gantt());
+$('zm').onchange=()=>{px=+$('zm').value;ls.set('zm',px);if(cur){gantt();toNow()}};{const z=ls.get('zm');if(['5.2','8','13'].includes(z)){$('zm').value=z;px=+z}}
+let day=today();setInterval(()=>{if(day!==today()){day=today();if($('pn').hidden)render()}},6e4);
+// ===== 엑셀 =====
+const lib=()=>window.ExcelJS?Promise.resolve():new Promise((r,j)=>{const s=document.createElement('script');s.src='exceljs.min.js';s.onload=r;s.onerror=j;document.head.append(s)});
+function book(){const wb=new ExcelJS.Workbook(),ws=wb.addWorksheet('간트차트',{properties:{outlineProperties:{summaryBelow:false}},views:[{state:'frozen',xSplit:5,ySplit:5}],pageSetup:{orientation:'landscape',paperSize:8,fitToPage:true,fitToWidth:1,fitToHeight:0,printTitlesRow:'3:5'}}),D=today(),[a,b]=range(),wk=[];for(let i=a;i<b;i+=7)wk.push(i);const LC=5+wk.length,m3=M.find(m=>m.id==='m3'),m4=M.find(m=>m.id==='m4');
+ const ar=c=>'FF'+c.slice(1).toUpperCase(),fill=c=>({type:'pattern',pattern:'solid',fgColor:{argb:ar(c)}}),hat={type:'pattern',pattern:'lightUp',fgColor:{argb:'FF9E9E9E'},bgColor:{argb:'FFFFFFFF'}},font=(o={})=>({name:'맑은 고딕',size:9,...o}),thin={style:'thin',color:{argb:'FFD9D9D9'}};
+ const set=(r,c,v,o={})=>{const x=ws.getCell(r,c);if(v!==undefined)x.value=v;x.font=font(o.f);if(o.bg)x.fill=fill(o.bg);x.alignment={vertical:'middle',horizontal:o.h||'center'};return x};
+ [4,9,16,47,12].forEach((w,i)=>ws.getColumn(i+1).width=w);wk.forEach((_,i)=>ws.getColumn(6+i).width=4.2);ws.mergeCells(1,1,1,LC);ws.mergeCells(2,1,2,LC);
+ set(1,1,`${cur.title} · ${cur.subtitle}`,{h:'left',f:{size:14,bold:true}});set(2,1,`기준일 ${D} | ${cur.legend||''}  ▨ 기존 WBS v1.7에만 있던 구간  ◆ 마일스톤 | 빨간 선 = 오늘 주차, 굵은 선 = ${m3?md(m3.date)+' '+m3.name:''}, 점선 = ${m4?md(m4.date)+' '+m4.name:''} | └ = 바로 위 단계의 세부 Task`,{h:'left'});ws.getRow(1).height=24;
+ const H={bg:'#1F4E79',f:{bold:true,color:{argb:'FFFFFFFF'}}};['No','카테고리','업체','주요 Task','조정'].forEach((v,i)=>{ws.mergeCells(3,i+1,5,i+1);set(3,i+1,v,H)});
+ let s=0;const mk=i=>ds(wk[i]).slice(0,7);for(let i=1;i<=wk.length;i++)if(i===wk.length||mk(i)!==mk(s)){if(i-1>s)ws.mergeCells(3,6+s,3,5+i);set(3,6+s,(i-s<2?'':mk(s).slice(2,4)+'.')+ +mk(s).slice(5)+'월',H);s=i}
+ const inW=(d,i)=>{const n=dn(d);return n>=wk[i]&&n<wk[i]+7};wk.forEach((w,i)=>{set(4,6+i,md(ds(w)),{...H,f:{...H.f,size:7}});const h=[...hol].find(([d])=>inW(d,i));set(5,6+i,inW(D,i)?'오늘':m3&&inW(m3.date,i)?'2차 오픈':m4&&inW(m4.date,i)?'3차 오픈':h?h[1]:'W'+(i+1),{bg:'#F2F2F2',f:{size:7}})});
+ let r=6;const line=lv=>{for(let c=1;c<=LC;c++)ws.getCell(r,c).border={top:thin,bottom:thin,left:thin,right:thin};ws.getRow(r).height=17;if(lv)ws.getRow(r).outlineLevel=lv};
+ const head=(t,c,f,memo,lv)=>{line(lv);ws.mergeCells(r,1,r,5);const x=set(r,1,t,{h:'left',bg:c,f:{bold:true,...f}});if(memo)x.note={texts:[{text:memo}]};for(let i=6;i<=LC;i++)ws.getCell(r,i).fill=fill('#F2F2F2');r++};
+ head('◆ 마일스톤','#D9E1F2');for(const m of M){line(1);set(r,4,`${m.name} (${m.scope?m.scope+', ':''}${md(m.date)})`,{h:'left'});const i=wk.findIndex((_,i)=>inW(m.date,i));if(i>=0)set(r,6+i,'◆',{f:{size:11,color:{argb:'FFC00000'}}});r++}
+ const row=(t,g,lv)=>{line(lv);[t.no,t.cat,t.org,(t.parent?'└ ':'')+t.name,adj(t)].forEach((v,i)=>set(r,i+1,v,{h:i===3?'left':'center',bg:g.light}));const hit=(z,i)=>dn(z[0])<wk[i]+7&&dn(z[1])>=wk[i],k=col(t);wk.forEach((_,i)=>{if(t.segs.some(z=>hit(z,i)))ws.getCell(r,6+i).fill=fill(k);else if(t.base.some(z=>hit(z,i)))ws.getCell(r,6+i).fill=hat});
+  for(const z of t.segs){const i=wk.findIndex((_,i)=>hit(z,i)),n=wk.filter((_,i)=>hit(z,i)).length;let q=6+i;if(n<2){q++;while(q<LC&&t.segs.some(y=>hit(y,q-6)))q++}const x=ws.getCell(r,Math.min(q,LC));x.value=rng([z]);x.font=font({size:7,color:{argb:n>1?'FFFFFFFF':'FF404040'}});x.alignment={vertical:'middle',horizontal:'left'}}r++};
+ for(const g of G){const l=T.filter(t=>t.cat===g.id),cc=l.filter(t=>t.cc);if(!l.length)continue;head(`${g.no}. ${g.title}  (${g.desc})`,g.color,{color:{argb:'FFFFFFFF'}},g.memo);for(const t of l)if(!t.cc)row(t,g,1);if(cc.length){head('   ▸ 공통코드 Task (모든 카테고리 같은 기간)',g.light,{},'',1);for(const t of cc)row(t,g,2)}}
+ const ed=(d,side,style,c)=>{const j=d?wk.findIndex((_,i)=>inW(d,i)):-1;if(j>=0)for(let i=4;i<r;i++){const x=ws.getCell(i,6+j);x.border={...x.border,[side]:{style,color:{argb:c}}}}};ed(D,'left','medium','FFFF0000');ed(m3?.date,'right','thick','FF000000');ed(m4?.date,'right','mediumDashed','FF000000');
+ const tbl=(n,h,rows,w)=>{const s=wb.addWorksheet(n,{views:[{state:'frozen',ySplit:1}]});s.addRow(h).eachCell(c=>{c.fill=fill('#1F4E79');c.font=font({bold:true,color:{argb:'FFFFFFFF'}});c.alignment={horizontal:'center'}});for(const[c,v]of rows)s.addRow(v).eachCell({includeEmpty:true},x=>{x.font=font();x.alignment={vertical:'top',wrapText:true};x.fill=fill(grp(c)?.light||'#FFFFFF');x.border={bottom:thin}});w.forEach((v,i)=>s.getColumn(i+1).width=v);if(h.length)s.autoFilter={from:{row:1,column:1},to:{row:1,column:h.length}}};
+ const nn=t=>(t.parent?'└ ':'')+t.name,bs=t=>t.base.length?rng(t.base):'(없음)';
+ tbl('변경 내역',['카테고리','업체','주요 Task','기존 WBS v1.7','직전안(12/23)','v2안','현재','변경','직전안 대비','비고(근거)'],[...T.filter(t=>t.isNew||moved(t)||!same(t.base,t.segs)||t.diff!=='유지').map(t=>[t.cat,[t.cat,t.org,nn(t),bs(t),t.prev,t.isNew?'(없음)':rng(t.plan),rng(t.segs),adj(t),t.diff,t.basis]]),...cur.tasks.filter(t=>t.del).map(t=>[t.cat,[t.cat,t.org,nn(t),bs(t),t.prev,t.isNew?'(없음)':rng(t.plan),'(삭제)','삭제',t.diff,t.basis]])],[10,18,42,18,18,20,20,14,22,70]);
+ tbl('진행 점검',['No','카테고리','업체','주요 Task','시작일','종료일','상태','완료 확인일','확인 필요','메모'],T.map(t=>[t.cat,[t.no,t.cat,t.org,nn(t),st(t),en(t),t.st==='대체'?'재계획됨':t.st,t.done,need(t),t.memo]]),[5,10,18,45,12,12,10,12,11,40]);
+ tbl('점검 항목',['점검 내용','카테고리','업체','주요 Task','근거','처리'],F.map(f=>[f.cats[0],[RULES[f.r][0],f.cats.join(', '),f.org,f.name,f.m,acked(f)?'문제없음':'']]),[44,16,18,42,60,10]);
+ if(cur.commonCodes?.length){tbl('공통코드 Task(동일 기간)',cur.commonCodes[0],cur.commonCodes.slice(1).map(v=>['',v]),[30,24,10,34,34,34,34,34,34,44]);wb.getWorksheet('공통코드 Task(동일 기간)').addRow([]).worksheet.addRow([cur.commonNote])}
+ const n=wb.addWorksheet('기준·가정');n.getColumn(1).width=130;cur.notes.forEach(x=>{const c=n.addRow(['■ '+x]).getCell(1);c.font=font({size:10});c.alignment={wrapText:true,vertical:'top'}});return wb}
+$('xl').onclick=async()=>{const b=$('xl');b.disabled=true;b.textContent='만드는 중';try{await lib();saveFile(`${cur.fileName||'구축일정_간트'}_${today().replaceAll('-','')}.xlsx`,await book().xlsx.writeBuffer(),'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')}catch(e){console.error(e);toast('엑셀을 만들지 못했습니다. 다시 시도하세요.')}b.disabled=false;b.textContent='엑셀 내려받기'};
+// ===== 시작 =====
+{const tk=ls.get('token');let c={};try{c=JSON.parse(ls.get('conn'))||{}}catch{}if(tk&&c.owner){connect();open_({...c,token:tk},false,true)}else connect()}
+}
